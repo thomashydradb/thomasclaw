@@ -16,7 +16,6 @@ import {
   SelectValue,
 } from "~/components/ui/select";
 import {
-  RADAR_COMPETITORS,
   REP_STATUS_LABELS,
   TRACKED_ROLE_LABELS,
 } from "~/server/radar/config";
@@ -42,11 +41,17 @@ export function RepsView() {
     RADAR_REPS_DEFAULT_INPUT.status,
   );
   const [competitorSlug, setCompetitorSlug] = useState<string>(ALL_COMPETITORS);
+  const [categorySlug, setCategorySlug] = useState<string>(ALL_COMPETITORS);
 
   const { data, isLoading, error, refetch } = trpc.radar.getReps.useQuery({
     status,
     ...(competitorSlug !== ALL_COMPETITORS ? { competitorSlug } : {}),
+    ...(categorySlug !== ALL_COMPETITORS ? { categorySlug } : {}),
   });
+  const competitorsQuery = trpc.radar.getCompetitors.useQuery();
+  const competitorOptions = competitorsQuery.data?.competitors ?? [];
+  const categoriesQuery = trpc.radar.getCategories.useQuery();
+  const categoryOptions = categoriesQuery.data?.categories ?? [];
 
   return (
     <div className="space-y-4 md:space-y-6">
@@ -66,6 +71,24 @@ export function RepsView() {
           </Tabs>
         </div>
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+          {categoryOptions.length > 0 && (
+            <Select value={categorySlug} onValueChange={setCategorySlug}>
+              <SelectTrigger
+                className="w-full sm:w-44"
+                aria-label="Filter by category"
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value={ALL_COMPETITORS}>All categories</SelectItem>
+                {categoryOptions.map((c) => (
+                  <SelectItem key={c.id} value={c.slug}>
+                    {c.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
           <Select value={competitorSlug} onValueChange={setCompetitorSlug}>
             <SelectTrigger
               className="w-full sm:w-48"
@@ -75,14 +98,15 @@ export function RepsView() {
             </SelectTrigger>
             <SelectContent>
               <SelectItem value={ALL_COMPETITORS}>All competitors</SelectItem>
-              {RADAR_COMPETITORS.map((c) => (
+              {competitorOptions.map((c) => (
                 <SelectItem key={c.slug} value={c.slug}>
-                  {c.name}
+                  {c.active ? c.name : `${c.name} (paused)`}
                 </SelectItem>
               ))}
             </SelectContent>
           </Select>
           <AddRepDialog
+            competitors={competitorOptions.filter((c) => c.active)}
             defaultCompetitorSlug={
               competitorSlug !== ALL_COMPETITORS ? competitorSlug : undefined
             }
@@ -127,7 +151,7 @@ export function RepsView() {
             <EmptyState
               icon={UsersRound}
               title="No reps yet"
-              description="Refresh the roster to find sales-facing people at each competitor, or add a rep by LinkedIn URL."
+              description="Refresh the roster to find sales-facing people at each competitor, add a rep by LinkedIn URL, or add competitors in Settings."
             />
           ) : (
             <div className="space-y-4">

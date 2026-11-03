@@ -1,16 +1,30 @@
 import { ToolLoopAgent, stepCountIs } from "ai";
-import type { ToolSet, SystemModelMessage } from "ai";
+import type { ToolSet, SystemModelMessage, StopCondition } from "ai";
 import { db } from "~/server/clients/db";
 import { isHydraConfigured } from "~/server/clients/hydradb";
 import { getComposioForInstance } from "~/server/clients/composio";
 import { loadMcpTools } from "~/server/clients/mcp";
+import {
+  ASSISTANT_CONVERSATION_KIND,
+  ASSISTANT_CONVERSATION_TITLE,
+} from "~/server/assistant/thread/conversation";
+import {
+  assistantSessionConfig,
+  guardAssistantTools,
+} from "~/server/assistant/thread/policy";
+import { createAssistantTools } from "~/server/assistant/thread/tools";
 import { resolveAgentModel, isHouseModel } from "./resolve-model";
 import { buildSystemPrompt } from "./system-prompt";
+import { isRadarUser } from "~/server/radar/access";
+import { recordTurn, type TurnPart } from "../activity-memory";
 import {
   createCustomTools,
+  createRadarReadTools,
   searchMemoriesForContext,
   getBucketMemories,
 } from "./tools";
+import type { TurnRecall } from "./tools/memory-search";
+import { memoryOptOut } from "./memory-opt-out";
 import { getAlwaysInjectBucketSlugs } from "../bucket-service";
 import { getEnabledSkills } from "../skill-service";
 import { selectSkillsForTurn } from "../skill-retrieval";
@@ -19,7 +33,7 @@ import { pruneContext } from "./context/context-pruning";
 import {
   loadContextMessages,
   buildContext,
-  toPlainRecordSafe,
+  dropUnansweredUserTurns,
   toPrismaJson,
   runPostResponseTasks,
   sanitizeString,
@@ -29,11 +43,13 @@ import {
   DEFAULT_COMPACTION_SETTINGS,
   type CompactionSettings,
 } from "./context/token-estimation";
-import { stripToolResultEchoes } from "./strip-tool-echoes";
 import { settleOnAbort } from "./settle-on-abort";
+import { createSpaceSendCheck } from "./space-send-check";
+import { listSpacesForUser } from "~/server/office/spaces/access";
+import { assistantPartsFromSteps } from "./step-parts";
 import type { ReconstructedMessage } from "./types";
 
-type MessageSource = "web" | "telegram" | "cron";
+type MessageSource = "web" | "telegram" | "cron" | "whatsapp";
 
 /**
  * Wraps every tool's execute function to sanitize its return value,
@@ -66,6 +82,13 @@ function sanitizeToolResults(tools: ToolSet): ToolSet {
   return wrapped;
 }
 
+function isTurnPart(part: Record<string, unknown>): part is TurnPart {
+  return (
+    (part.type === "text" && typeof part.text === "string") ||
+    (part.type === "dynamic-tool" && typeof part.toolName === "string")
+  );
+}
+
 interface PrepareAgentRunParams {
   instanceId: string;
   userMessage: string;
@@ -79,6 +102,9 @@ interface PrepareAgentRunParams {
   // the user's active one - used by cron ("Scheduled tasks") and Telegram so
   // automated runs never pollute the chat the user currently has open.
   dedicatedConversationTitle?: string;
+  // Routes the run into the instance's one Assistant thread (find-or-create
+  // by kind). Telegram uses this when the user routed it to the Assistant.
+  dedicatedConversationKind?: "assistant";
   // Files attached to this turn. Images/PDFs become native model parts;
   // text-like files (csv/txt/json/md) are inlined as text.
   attachments?: Array<{ name: string; mediaType: string; data: string }>;
@@ -86,6 +112,17 @@ interface PrepareAgentRunParams {
   // the DB, so don't persist it again or append it to the built context (the
   // loaded history already ends with it). The caller removes the old reply.
   regenerate?: boolean;
+  // Replaces the default step cap - the web chat bounds each segment of a
+  // long run by time as well (see run-segments.ts).
+  stopWhen?: Array<StopCondition<ToolSet>>;
+  // What memory recall and skill selection match against, when the turn's
+  // message isn't the user's words (a continuation segment's hidden prompt).
+  recallQuery?: string;
+  // Loads only history written at or after this time, and no compaction
+  // summary. Scheduled runs pass their own start time, so a run sees its task
+  // (and its earlier segments) instead of every past run in the shared
+  // conversation, which had grown to a million tokens of context per step.
+  historySince?: Date;
 }
 
 interface PrepareAgentRunResult {
@@ -97,6 +134,10 @@ interface PrepareAgentRunResult {
   // but aborted runs (Stop) and zero-step provider errors never reach onFinish
   // - callers MUST also invoke this from their own cleanup (it's idempotent).
   closeMcp: () => Promise<void>;
+  // The pre-created assistant row this run fills.
+  assistantMessageId: string;
+  // Incognito turns load no history, so a later segment can't pick this one up.
+  canResume: boolean;
 }
 
 type PrepareResult = { status: "ready"; result: PrepareAgentRunResult };
@@ -111,8 +152,12 @@ export async function prepareAgentRun(
     userMessageType,
     conversationId: pinnedConversationId,
     dedicatedConversationTitle,
+    dedicatedConversationKind,
     attachments = [],
     regenerate = false,
+    stopWhen = [stepCountIs(100)],
+    recallQuery = userMessage,
+    historySince,
   } = params;
 
   // Select only what this function reads - the full row drags every prompt
@@ -138,15 +183,28 @@ export async function prepareAgentRun(
 
   const user = await db.user.findUnique({
     where: { id: instance.userId },
-    select: { timezone: true },
+    select: { timezone: true, email: true, emailVerified: true, name: true },
   });
 
   const userTimezone = user?.timezone ?? "UTC";
+  // The spaces the user is in (docs/bot-office.md, Spaces): named in the
+  // system prompt and searchable through space_search.
+  const spaces = isHydraConfigured()
+    ? await listSpacesForUser(instance.userId).catch(() => [])
+    : [];
+  // Radar tools only for users who pass the Radar gate (D12).
+  const radarUser =
+    user !== null &&
+    isRadarUser({ email: user.email, emailVerified: user.emailVerified });
 
   // Incognito is an interactive-surface privacy mode. Cron runs are unattended
   // and depend on memory/knowledge injection - a forgotten ghost toggle must
   // not silently gut scheduled tasks or hide their output.
   const incognito = instance.incognitoMode && source !== "cron";
+  // Every run recalls and writes HydraDB memory unless the user explicitly
+  // said otherwise: incognito, or this request telling it not to.
+  const memoryOptedOut = !incognito && memoryOptOut(recallQuery);
+  const memoryOff = incognito || memoryOptedOut;
   const activeBucket = instance.activeMemoryBucket;
 
   // Resolve which session this run writes to, in priority order:
@@ -156,6 +214,7 @@ export async function prepareAgentRun(
   const conversationSelect = {
     id: true,
     title: true,
+    kind: true,
     lastPersonalityId: true,
     compactionCount: true,
     memoryFlushCount: true,
@@ -169,6 +228,23 @@ export async function prepareAgentRun(
         select: conversationSelect,
       })
     : null;
+
+  if (!conversation && dedicatedConversationKind === "assistant") {
+    conversation =
+      (await db.conversation.findFirst({
+        where: { instanceId, kind: ASSISTANT_CONVERSATION_KIND },
+        select: conversationSelect,
+        orderBy: { createdAt: "asc" },
+      })) ??
+      (await db.conversation.create({
+        data: {
+          instanceId,
+          title: ASSISTANT_CONVERSATION_TITLE,
+          kind: ASSISTANT_CONVERSATION_KIND,
+        },
+        select: conversationSelect,
+      }));
+  }
 
   if (!conversation && dedicatedConversationTitle) {
     conversation =
@@ -232,6 +308,10 @@ export async function prepareAgentRun(
     }
   }
   const conversationId = conversation.id;
+  // The Assistant thread keeps its restricted tool set whatever surface the
+  // turn came from and whether or not the pilot flag is still on: a thread
+  // that once had the boundary never silently loses it.
+  const assistantThread = conversation.kind === ASSISTANT_CONVERSATION_KIND;
 
   // Active personality overrides the instance soul prompt when set.
   const activePersonality = instance.activePersonalityId
@@ -277,24 +357,25 @@ export async function prepareAgentRun(
 
   // Memory recall, always-inject product knowledge, and enabled skills are
   // independent reads that all feed buildSystemPrompt() - fetch them
-  // concurrently instead of serially. Incognito chats skip all recall.
-  const [relevantMemories, productKnowledge, skills] = await Promise.all([
-    incognito
-      ? Promise.resolve<string[]>([])
-      : searchMemoriesForContext(instanceId, userMessage, activeBucket),
-    incognito
+  // concurrently instead of serially. Incognito chats skip all recall; a
+  // request that opted out of memory still gets its skills.
+  const [recall, productKnowledge, skills] = await Promise.all([
+    memoryOff
+      ? Promise.resolve<TurnRecall>({ memories: [], failed: false })
+      : searchMemoriesForContext(instanceId, recallQuery, activeBucket),
+    memoryOff
       ? Promise.resolve<string[]>([])
       : getAlwaysInjectBucketSlugs(instanceId).then((buckets) =>
           Promise.all(
             buckets.map((bucket) =>
-              getBucketMemories(instanceId, bucket, userMessage),
+              getBucketMemories(instanceId, bucket, recallQuery),
             ),
           ).then((lists) => lists.flat()),
         ),
     incognito
       ? Promise.resolve([])
       : getEnabledSkills(instanceId).then((enabled) =>
-          selectSkillsForTurn(enabled, instanceId, userMessage),
+          selectSkillsForTurn(enabled, instanceId, recallQuery),
         ),
   ]);
 
@@ -304,7 +385,8 @@ export async function prepareAgentRun(
       identityPrompt: effectiveIdentityPrompt,
       userPrompt: instance.userPrompt,
       activePersonalityName,
-      relevantMemories,
+      relevantMemories: recall.memories,
+      recallFailed: recall.failed,
       productKnowledge,
       skills,
       hasCompactionSummary: !!conversation.lastCompactionSummary,
@@ -315,7 +397,11 @@ export async function prepareAgentRun(
       // free Kimi/DeepSeek (the mainstream path since key-less onboarding).
       uncensored: isHouseModel(instance.anthropicModel) && !personaApplies,
       incognito,
+      memoryOptOut: memoryOptedOut,
       hydra: isHydraConfigured(),
+      radar: radarUser && !assistantThread,
+      assistant: assistantThread,
+      spaces: spaces.map((s) => s.name),
     }),
   );
 
@@ -399,12 +485,22 @@ export async function prepareAgentRun(
   const personaSwitchNoteRe =
     /^\[Your active personality was just (?:switched|turned off)[^\]]*\]\n\n/;
 
-  const dbMessages = incognito
+  const historyFrom =
+    historySince &&
+    (!conversation.lastCompactionAt ||
+      historySince > conversation.lastCompactionAt)
+      ? historySince
+      : conversation.lastCompactionAt;
+  const loadedMessages = incognito
     ? []
-    : await loadContextMessages(conversationId, conversation.lastCompactionAt);
+    : await loadContextMessages(conversationId, historyFrom);
+  const dbMessages =
+    source === "cron"
+      ? dropUnansweredUserTurns(loadedMessages)
+      : loadedMessages;
   const aiMessages = buildContext(
     dbMessages,
-    incognito ? null : conversation.lastCompactionSummary,
+    incognito || historySince ? null : conversation.lastCompactionSummary,
     // On regenerate the loaded history already ends with this user turn -
     // appending it again would send it to the model twice.
     regenerate ? null : userContent,
@@ -473,6 +569,27 @@ export async function prepareAgentRun(
     (async () => {
       const { client: composio, composioUserId } =
         await getComposioForInstance(instanceId);
+      if (assistantThread) {
+        // Provider-side restriction first; if the Tool Router rejects the
+        // config the plain session is still wrapped by the policy guard, which
+        // is the enforced boundary either way.
+        let session;
+        try {
+          session = await composio.create(
+            composioUserId,
+            assistantSessionConfig(),
+          );
+        } catch (err) {
+          console.error(
+            "[setup] assistant session config rejected, falling back to guard only",
+            err instanceof Error ? err.message : err,
+          );
+          session = await composio.create(composioUserId, {
+            manageConnections: false,
+          });
+        }
+        return guardAssistantTools(await session.tools());
+      }
       const session = await composio.create(composioUserId, {
         manageConnections: {
           waitForConnections: true,
@@ -480,19 +597,54 @@ export async function prepareAgentRun(
       });
       return session.tools();
     })(),
-    loadMcpTools(instanceId),
+    // User-configured MCP servers are open-ended tool paths; the Assistant
+    // thread never loads them.
+    assistantThread
+      ? Promise.resolve({ tools: {} as ToolSet, close: async () => undefined })
+      : loadMcpTools(instanceId),
   ]);
 
+  // Spaces the user is in give the run space_search; the first read arms
+  // the send check, which then holds every write until the user says yes.
+  const sendCheck = createSpaceSendCheck();
   const customTools = createCustomTools(instanceId, userTimezone, {
     activeBucket,
     incognito,
+    memory: !memoryOptedOut,
+    radar:
+      radarUser && user && !assistantThread
+        ? { userId: instance.userId, email: user.email, conversationId }
+        : null,
+    spaces:
+      spaces.length && user
+        ? {
+            userId: instance.userId,
+            userName: user.name,
+            spaces: spaces.map((s) => ({ id: s.id, name: s.name })),
+            onRead: sendCheck.arm,
+          }
+        : null,
   });
+  if (assistantThread) {
+    // No schedules or images from the Assistant thread: automations are
+    // suggested in text and created by the user elsewhere.
+    delete customTools.schedule;
+    delete customTools.generate_image;
+    Object.assign(
+      customTools,
+      createAssistantTools({ instanceId, userId: instance.userId }),
+      // Radar users read the team's Radar here too; its write tools stay out.
+      radarUser ? createRadarReadTools(isHydraConfigured()) : {},
+    );
+  }
 
-  const allTools: ToolSet = sanitizeToolResults({
-    ...composioTools,
-    ...customTools,
-    ...mcp.tools,
-  });
+  const allTools: ToolSet = sanitizeToolResults(
+    sendCheck.guard({
+      ...composioTools,
+      ...customTools,
+      ...mcp.tools,
+    }),
+  );
 
   // Resolve the model first (house models ride owner keys; Claude/custom
   // models ride the user's own key). Fails closed with a PRECONDITION_FAILED
@@ -529,9 +681,12 @@ export async function prepareAgentRun(
           }),
     } satisfies SystemModelMessage,
     tools: allTools,
-    stopWhen: stepCountIs(100),
+    stopWhen,
+    // Rate limits and overloads are the common transient failures, and the
+    // SDK's default 2 retries (2s, 4s) gave up on them; retries honor the
+    // provider's retry-after and stop when the run is aborted.
+    maxRetries: 4,
     onFinish: async (result) => {
-      let executorText = "";
       try {
         const { totalUsage, steps } = result;
         const inputTokens = totalUsage.inputTokens ?? 0;
@@ -541,45 +696,7 @@ export async function prepareAgentRun(
         const cacheWriteTokens =
           totalUsage.inputTokenDetails?.cacheWriteTokens ?? 0;
 
-        // Build the agent's tool parts (the cockpit's source of truth) +
-        // collect its full text. TEXT CHAT IS SINGLE-AGENT: the persisted
-        // message is [tool parts] + [the agent's FULL text] - no Agent A
-        // narration/condensing. The two-agent split exists only on the voice
-        // plane (the realtime worker narrates aloud; /api/voice-turn returns
-        // this same full text for it to speak from).
-        const assistantParts: Array<Record<string, unknown>> = [];
-
-        for (const step of steps) {
-          for (const tc of step.toolCalls) {
-            // Match by toolCallId, never by index: toolResults excludes
-            // tool-ERROR parts, so with calls [A, B] where A errored, index
-            // pairing would persist A with B's output - and that corrupted
-            // transcript feeds back into the model on every later turn.
-            const tr = step.toolResults.find(
-              (r) => r.toolCallId === tc.toolCallId,
-            );
-            const tcInput = toPlainRecordSafe(tc.input);
-            const tcResult = tr ? toPlainRecordSafe(tr.output) : null;
-
-            assistantParts.push({
-              type: "dynamic-tool" as const,
-              toolCallId: tc.toolCallId,
-              toolName: tc.toolName,
-              state: tcResult ? "output-available" : "input-available",
-              input: tcInput,
-              output: tcResult ?? {},
-            });
-          }
-
-          const stepText = stripToolResultEchoes(step.text);
-          if (stepText) {
-            executorText += (executorText ? "\n\n" : "") + stepText;
-          }
-        }
-
-        if (executorText.trim()) {
-          assistantParts.push({ type: "text" as const, text: executorText });
-        }
+        const assistantParts = assistantPartsFromSteps(steps);
 
         // Update the pre-created assistant message with final content + totals
         await db.message.update({
@@ -621,6 +738,21 @@ export async function prepareAgentRun(
         // Incognito turns never flush memory or compact - nothing persists.
         if (incognito) {
           return;
+        }
+
+        // Remember the whole turn (what was said, which tools ran and what
+        // they touched) in HydraDB, next to the user's knowledge - unless
+        // the user told this request not to use memory.
+        if (!memoryOptedOut) {
+          void recordTurn({
+            instanceId,
+            conversationId,
+            conversationTitle: conversation.title,
+            assistantMessageId: assistantMessageRow.id,
+            source,
+            userText: userMessage,
+            parts: assistantParts.filter(isTurnPart),
+          });
         }
 
         const flushSafeMessages = prunedMessages.map((m) =>
@@ -666,6 +798,8 @@ export async function prepareAgentRun(
       messages: prunedMessages,
       conversationId,
       closeMcp: () => mcp.close(),
+      assistantMessageId: assistantMessageRow.id,
+      canResume: !incognito,
     },
   };
 }

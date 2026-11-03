@@ -4,7 +4,7 @@
 
 This is the AI agent runtime for TrustClaw. It orchestrates LLM calls (the owner-funded house models - default `house/kimi-k3` - or Anthropic Claude with the user's own key) with Composio tools (external service integrations) and custom tools (memory, scheduling), while managing the context window through a 3-layer system adapted from [pi-mono](https://github.com/nicholasgasior/pi-mono) and [OpenClaw](https://github.com/nicholasgasior/openclaw).
 
-Entry point: `prepareAgentRun()` in `setup.ts`, consumed by `app/api/chat/route.ts` (web), `app/api/telegram-webhook/route.ts`, and `app/api/cron/trustclaw/execute/route.ts`.
+Entry point: `prepareAgentRun()` in `setup.ts`, consumed by `app/api/chat/route.ts` (web), `app/api/telegram-webhook/telegram-segment.ts`, and `server/cron/run-single-job.ts` (plus their `continue` routes for later segments of a long run).
 
 ## Architecture
 
@@ -43,6 +43,9 @@ agent/
 ├── strip-tool-echoes.ts        # Strips echoed tool results from assistant text
 ├── system-prompt.ts            # Builds system prompt from identity + soul + user + memory
 ├── error-parser.ts             # Parses Composio/Anthropic errors into user-friendly messages
+├── run-segments.ts             # Segment budgets, continuation prompt, decideSegmentEnd (long runs)
+├── generate-segment.ts         # One segment via agent.generate() - cron and Telegram
+├── step-parts.ts               # Steps -> persisted assistant parts (onFinish + aborted segments)
 │
 ├── context/                    # Context window management
 │   ├── build-context.ts        # DB loading, message reconstruction, post-response orchestration
@@ -62,6 +65,7 @@ agent/
     ├── hydra-search.ts / hydra-relations.ts  # Explicit HydraDB read tools (per-instance collection)
     ├── knowledge-ingest.ts / knowledge-add-url.ts  # Knowledge write tools (HydraDB), dropped in incognito
     ├── schedule.ts / .schema.ts       # Create/list/delete cron jobs
+    ├── radar/                         # Radar tools (queue, account, propose action, note, search over the HydraDB mirror)
     └── cron-utils.ts           # computeNextRunAt(), validateCronExpression()
 ```
 
@@ -78,7 +82,7 @@ Runs **before** every LLM call. Trims large tool results to save tokens.
 | Soft trim | Context chars > 30% of window | Tool results > 4KB: keep first 1500 + `...[trimmed]...` + last 1500 chars |
 | Hard clear | Context chars > 50% of window | Replace oldest tool results (> 50KB total) with `[Old tool result content cleared]` |
 
-Protected zone: last 3 assistant turns are never pruned.
+Protected zone: the last 3 assistant turns, capped at 25% of the window - past that, older protected turns become prunable (a segmented long run packs dozens of tool results into each row). The newest turn is never pruned.
 
 ### Layer 2: Memory Flush (`compaction/memory-flush.ts`)
 
@@ -124,10 +128,15 @@ When real LLM usage is available (from `result.usage` after `streamText()`), tho
 ## Tools
 
 ### Custom tools (always available)
-- **memory_save / memory_search**: only when HydraDB is configured (memory has no other store) and not incognito. They write/search HydraDB memory items via `tools/hydra-memory.ts`; a failure is returned to the model with an `error` so it can't claim success. Per-turn recall (`searchMemoriesForContext`) covers the active bucket plus General, capped at 5, and never throws
+- **memory_save / memory_search**: only when HydraDB is configured (memory has no other store) and not incognito. They write/search HydraDB memory items via `tools/hydra-memory.ts`; a failure is returned to the model with an `error` so it can't claim success. Per-turn recall (`searchMemoriesForContext`) runs on every run, covers the active bucket plus General, capped at 5, and never throws: it returns `{ memories, failed }`, retrying once when the first attempt failed fast, and a failed recall puts "Memory recall failed" in the prompt so the model calls `memory_search` itself. The only ways a run skips memory are incognito and an explicit per-request opt-out (`memory-opt-out.ts`: "answer without memory", "don't save this"), which drops recall, product knowledge, the memory tools and `recordTurn` for that request (skills and knowledge tools stay)
 - **hydra_search / hydra_relations**: only when `HYDRADB_API_KEY` + `HYDRADB_DATABASE` are set; scoped to `hydraCollectionFor(instanceId)`. There is no separate `hydra_remember` - `memory_save` is the HydraDB write path
 - **knowledge_ingest / knowledge_add_url**: write paths into the HydraDB knowledge layer (dropped in incognito, like `memory_save`). `knowledge_ingest` takes content the agent already read through a Composio app tool plus a stable `sourceKey`; `knowledge_add_url` fetches a public page/PDF. Both go through `../knowledge-service.ts`, which records a `KnowledgeSource` row in Neon and never stores the content there. The system prompt restricts ingestion to explicit user requests (or user-created schedules) because the content is untrusted.
 - **schedule**: Create/list/delete cron jobs (see `../../../app/api/cron/trustclaw/CLAUDE.md`)
+- **radar_queue / radar_account / radar_propose_action / radar_note / radar_search**: Competitor Deal Radar, only for users who pass the Radar gate (`tools/radar/`). `radar_search` exists only when HydraDB is configured and reads the team's shared Radar collection (`hydraRadarCollection()`), never the user's own. The read subset (`createRadarReadTools`: queue, account, competitors, search) is also what the Assistant thread gets.
+- **office_status / smoke_break_ideas**: reads of the user's own agents, on in incognito and in the Assistant thread. `office_status` is the Bot Office floor; `smoke_break_ideas` reads `office_smoke_break` rows (ideas, participants, email status, a bounded transcript on request).
+
+### What a turn leaves behind
+`onFinish` persists the assistant row, then (never in incognito) calls `recordTurn` (`../activity-memory.ts`) so the whole turn - the user's words, the reply, every tool call with bounded input and output - is one `conversation_turn` document in the user's HydraDB collection (`turn_<assistantMessageId>`, upserted). It is knowledge, not memory: `hydra_search` and knowledge recall find it, per-turn memory recall does not.
 
 ## Skill selection
 
@@ -160,7 +169,9 @@ Built by `system-prompt.ts`. Sections:
 | Reserve tokens | 20,000 | `context/token-estimation.ts` |
 | Keep recent tokens | 20,000 | `context/token-estimation.ts` |
 | Message safety cap | 200 | `context/build-context.ts` |
-| Max tool steps | 100 | `setup.ts` (via `stepCountIs(100)`) |
+| Max tool steps | 100 (per segment for web, cron, Telegram) | `setup.ts` default `stopWhen`; `run-segments.ts` |
+| Segment budget (web, cron, Telegram) | 200s soft / 255s hard, 30 segments | `run-segments.ts` |
+| Protected tail cap | 25% of window (newest turn always whole) | `context/context-pruning.ts` |
 | Soft trim ratio | 0.3 | `context/context-pruning.ts` |
 | Hard clear ratio | 0.5 | `context/context-pruning.ts` |
 | Soft trim head/tail | 1,500 chars each | `context/context-pruning.ts` |
@@ -188,6 +199,7 @@ The compaction system is adapted from two open-source projects. All prompts and 
 
 | File | Imports |
 |------|---------|
-| `app/api/chat/route.ts` | `prepareAgentRun` - web streaming via `agent.stream()` |
-| `app/api/telegram-webhook/route.ts` | `prepareAgentRun` - telegram via `agent.generate()` |
-| `app/api/cron/trustclaw/execute/route.ts` | `prepareAgentRun`, `computeNextRunAt` - cron via `agent.generate()` |
+| `app/api/chat/route.ts` | `prepareAgentRun` - web streaming via `agent.stream()`, first segment |
+| `app/api/chat/continue/route.ts` | `prepareAgentRun` - later segments of a long web run (hidden continuation prompt, `recallQuery` = the task) |
+| `app/api/telegram-webhook/telegram-segment.ts` | `prepareAgentRun` + `generateSegment` - telegram via `agent.generate()`, one segment per webhook / `telegram-webhook/continue` invocation |
+| `server/cron/run-single-job.ts` | `prepareAgentRun` + `generateSegment`, `computeNextRunAt` - cron via `agent.generate()`, one segment per `execute` / `cron/trustclaw/continue` invocation (cron prompt re-attached to the continuation, since scheduled runs share one conversation; `historySince` = the run's start, so each run loads only its own turns and no compaction summary) |

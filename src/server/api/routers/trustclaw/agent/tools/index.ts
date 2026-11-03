@@ -7,7 +7,19 @@ import { createHydraSearchTool } from "./hydra-search";
 import { createHydraRelationsTool } from "./hydra-relations";
 import { createKnowledgeIngestTool } from "./knowledge-ingest";
 import { createKnowledgeAddUrlTool } from "./knowledge-add-url";
+import { createOfficeStatusTool } from "./office-status";
+import { createSmokeBreakIdeasTool } from "./smoke-break-ideas";
+import { createSpaceSearchTool } from "./space-search";
 import { isHydraConfigured } from "~/server/clients/hydradb";
+import type { RadarToolActor } from "./radar/actor";
+import { createRadarAccountTool } from "./radar/radar-account";
+import { createRadarAddCompetitorTool } from "./radar/radar-add-competitor";
+import { createRadarCompetitorsTool } from "./radar/radar-competitors";
+import { createRadarMarkAccountTool } from "./radar/radar-mark-account";
+import { createRadarNoteTool } from "./radar/radar-note";
+import { createRadarProposeActionTool } from "./radar/radar-propose-action";
+import { createRadarQueueTool } from "./radar/radar-queue";
+import { createRadarSearchTool } from "./radar/radar-search";
 export { searchMemoriesForContext, getBucketMemories } from "./memory-search";
 
 interface CustomToolOptions {
@@ -15,8 +27,22 @@ interface CustomToolOptions {
   // When true, memory tools are omitted entirely (incognito chats neither
   // recall nor write to the long-term memory store).
   incognito?: boolean;
+  // False when this request explicitly turned memory off (memoryOptOut):
+  // the memory tools go, everything else stays.
+  memory?: boolean;
   // Override for tests. Defaults to isHydraConfigured() (env-driven).
   hydra?: boolean;
+  // Competitor Deal Radar tools, only for users who pass the Radar gate
+  // (docs/radar-redesign-plan.md 6.4). Null = no Radar tools.
+  radar?: RadarToolActor | null;
+  // The spaces the user is in (docs/bot-office.md, Spaces): adds
+  // space_search, whose first call arms the run's send check (onRead).
+  spaces?: {
+    userId: string;
+    userName: string;
+    spaces: { id: string; name: string }[];
+    onRead: () => void;
+  } | null;
 }
 
 export function createCustomTools(
@@ -24,17 +50,27 @@ export function createCustomTools(
   userTimezone = "UTC",
   options: CustomToolOptions = {},
 ): ToolSet {
-  const { activeBucket, incognito = false } = options;
+  const {
+    activeBucket,
+    incognito = false,
+    memory = true,
+    radar = null,
+    spaces = null,
+  } = options;
   const hydra = options.hydra ?? isHydraConfigured();
 
   const tools: ToolSet = {
     schedule: createScheduleTool(instanceId, userTimezone),
     generate_image: createGenerateImageTool(instanceId),
+    // Reads of the user's own agents (status, and the ideas from their
+    // smoke break) - on in incognito too.
+    office_status: createOfficeStatusTool(instanceId),
+    smoke_break_ideas: createSmokeBreakIdeasTool(instanceId),
   };
 
   // Memory lives in HydraDB, so without it there is no memory to offer -
   // advertising the tools would only produce failed saves.
-  if (hydra && !incognito) {
+  if (hydra && !incognito && memory) {
     tools.memory_save = createMemorySaveTool(instanceId, activeBucket);
     tools.memory_search = createMemorySearchTool(instanceId, activeBucket);
   }
@@ -45,6 +81,9 @@ export function createCustomTools(
   if (hydra) {
     tools.hydra_search = createHydraSearchTool(instanceId);
     tools.hydra_relations = createHydraRelationsTool(instanceId);
+    if (spaces && spaces.spaces.length > 0) {
+      tools.space_search = createSpaceSearchTool(spaces);
+    }
     if (!incognito) {
       // Knowledge ingestion is a write path - same incognito rule as memory.
       tools.knowledge_ingest = createKnowledgeIngestTool(instanceId);
@@ -52,5 +91,34 @@ export function createCustomTools(
     }
   }
 
+  // Radar reads are fine in incognito (the dataset is the team's, not the
+  // user's memory); the drafts and notes it writes are Radar history, not
+  // memory, so they stay on too.
+  if (radar) {
+    Object.assign(tools, createRadarReadTools(hydra));
+    tools.radar_propose_action = createRadarProposeActionTool(radar);
+    tools.radar_note = createRadarNoteTool(radar);
+    // Adding a competitor is a write (a row plus an Apify roster scan).
+    if (!incognito) {
+      tools.radar_add_competitor = createRadarAddCompetitorTool(radar);
+      tools.radar_mark_account = createRadarMarkAccountTool(radar);
+    }
+  }
+
+  return tools;
+}
+
+// Radar's read-only tools, for a caller already past the Radar gate. The
+// Assistant thread gets only these: it reads the team's Radar but drafts,
+// notes and marks stay on the Radar page and in the main chat.
+export function createRadarReadTools(hydra: boolean): ToolSet {
+  const tools: ToolSet = {
+    radar_queue: createRadarQueueTool(),
+    radar_account: createRadarAccountTool(),
+    radar_competitors: createRadarCompetitorsTool(),
+  };
+  // Radar's HydraDB mirror (the team's shared collection) - a read, so it
+  // stays on in incognito like hydra_search.
+  if (hydra) tools.radar_search = createRadarSearchTool();
   return tools;
 }

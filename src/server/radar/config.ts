@@ -1,9 +1,12 @@
 import type {
+  ActionKind,
+  ActionStatus,
   CeoLeadStatus,
   DigSkipReason,
   ExcludedReason,
   FeedFilter,
   IcpBuyerLevel,
+  LinkedinTouch,
   QualityVerdict,
   RadarWindow,
   ReactionType,
@@ -13,6 +16,8 @@ import type {
   SignalKind,
   Tier,
   TrackedRole,
+  TriageBand,
+  TriageStatus,
 } from "./types";
 
 // Client-safe constants for the Competitor Deal Radar
@@ -102,6 +107,55 @@ export const RADAR_COMPETITORS: readonly CompetitorConfig[] = [
   },
 ];
 
+// Competitor rows and categories (docs/radar-competitors-plan.md): the
+// limits the dialogs and schemas share. The services (competitors.ts,
+// categories.ts) are server-only; the UI imports these from here.
+export const COMPETITOR_SOURCES = ["seed", "manual", "agent"] as const;
+export type CompetitorSource = (typeof COMPETITOR_SOURCES)[number];
+export const COMPETITOR_NAME_MAX = 80;
+export const COMPETITOR_NOTES_MAX = 1000;
+export const COMPETITOR_ALIASES_MAX = 12;
+
+export const CATEGORY_COLORS = [
+  "chart-1",
+  "chart-2",
+  "chart-3",
+  "chart-4",
+  "chart-5",
+] as const;
+export type CategoryColor = (typeof CATEGORY_COLORS)[number];
+export const CATEGORY_LABEL_MAX = 40;
+export const CATEGORY_DESCRIPTION_MAX = 200;
+export const CATEGORY_MAX = 50;
+
+// Where the Apify account's usage limit is raised or the plan upgraded (the
+// Radar page links here when Apify refuses to start runs, plan-limit.ts).
+export const APIFY_BILLING_URL = "https://console.apify.com/billing";
+
+// Account marks (docs/radar-marks.md): permanent, team-wide decisions that
+// hide an account from the queue, the feed, the brief and Slack until the
+// mark is cleared. Order = menu order.
+export const ACCOUNT_MARKS = [
+  "in_crm",
+  "acted_on",
+  "customer",
+  "not_a_fit",
+] as const;
+export type AccountMark = (typeof ACCOUNT_MARKS)[number];
+export const ACCOUNT_MARK_LABELS: Record<
+  AccountMark,
+  { label: string; hint: string }
+> = {
+  in_crm: { label: "In CRM", hint: "Already in HubSpot or another CRM" },
+  acted_on: { label: "Acted on", hint: "Reached out or handled already" },
+  customer: { label: "Customer", hint: "Already a customer" },
+  not_a_fit: { label: "Not a fit", hint: "Never worth pursuing" },
+};
+export const MARK_SOURCES = ["manual", "bulk", "crm_match", "agent"] as const;
+export type MarkSource = (typeof MARK_SOURCES)[number];
+export const MARK_NOTE_MAX = 300;
+export const MARK_BULK_MAX = 500;
+
 // Verify HydraDB's LinkedIn slug on first run (runbook) and add it here.
 export const RADAR_SELF_COMPANY = {
   name: "HydraDB",
@@ -166,15 +220,20 @@ export const RADAR_ENRICH = {
 // harvestapi~linkedin-profile-scraper takes ONE of urls | queries |
 // publicIdentifiers | profileIds. Passing two (e.g. urls + queries) returned
 // every profile twice in the live test: send { urls } ONLY.
+// Roster runs are planned PER COMPETITOR (docs/radar-competitors-plan.md
+// C6): four employees queries each, so maxItems is a per-company cap and a
+// big competitor never starves a small one. Worst case per competitor is
+// (300 + 60 + 100 + 100) × $0.004 ≈ $2.25; the sum is checked against
+// RadarSettings.rosterBudgetUsd before the scan starts.
 export const RADAR_ROSTER = {
   profileScraperMode: "Short ($4 per 1k)",
   companyBatchMode: "all_at_once",
   runTimeoutSecs: 3600,
   queries: {
     // Sales, Business Development
-    roster_sales: { functionIds: ["25", "4"], maxItems: 600 },
+    roster_sales: { functionIds: ["25", "4"], maxItems: 300 },
     // CXO, Owner/Partner
-    roster_leaders: { seniorityLevelIds: ["310", "320"], maxItems: 150 },
+    roster_leaders: { seniorityLevelIds: ["310", "320"], maxItems: 60 },
     roster_solutions: {
       jobTitles: [
         "Solutions Engineer",
@@ -185,7 +244,7 @@ export const RADAR_ROSTER = {
         "Field Engineer",
         "Pre-Sales Engineer",
       ],
-      maxItems: 200,
+      maxItems: 100,
     },
     // Account management / customer success (function 26 in FINDINGS) by
     // title, so roster coverage matches the account_manager role rule.
@@ -195,9 +254,13 @@ export const RADAR_ROSTER = {
         "Technical Account Manager",
         "Customer Success Manager",
       ],
-      maxItems: 150,
+      maxItems: 100,
     },
   },
+  // Roster runs in flight per scan (four per competitor would otherwise all
+  // start at once and hit Apify's account memory limit); the tick starts
+  // the rest as runs finish.
+  maxConcurrentRuns: 8,
   recheckMaxPerScan: 200,
   recheckBatchSize: RADAR_PROFILE_SCRAPER_BATCH,
   bulkNoticeThreshold: 40,
@@ -209,6 +272,9 @@ export const RADAR_ROSTER = {
   freePlanItemCap: 25,
   // Run-log characters read when a short roster run has no other evidence.
   logMaxChars: 200_000,
+  // The roster digest reports a competitor added (Settings or agent) within
+  // this many hours before the scan finished, with its first roster counts.
+  newCompetitorHours: 24,
 } as const;
 
 // Vercel cron schedules are UTC: the activity scan cron fires daily at 14:00
@@ -354,8 +420,10 @@ export const TIER_SHORT_RULE: Record<Tier, string> = {
   cooled: "No activity in 30 days",
 };
 
+// Hours counted back from asOf; null = not an hour window ("scan" filters on
+// the latest scan's id, "all" has no bound).
 export const RADAR_WINDOW_HOURS: Record<RadarWindow, number | null> = {
-  "24h": 24,
+  scan: null,
   "7d": 168,
   "30d": 720,
   all: null,
@@ -363,20 +431,83 @@ export const RADAR_WINDOW_HOURS: Record<RadarWindow, number | null> = {
 
 export const RADAR_WINDOW_LABELS: Record<
   RadarWindow,
-  { button: string; label: string; lead: string }
+  { button: string; label: string; lead: string; hint: string }
 > = {
-  "24h": {
-    button: "24 hours",
-    label: "last 24 hours",
-    lead: "In the last 24 hours",
+  scan: {
+    button: "This scan",
+    label: "this scan",
+    lead: "In this scan",
+    hint: "What the latest scan found: the same rows as its Slack digest",
   },
-  "7d": { button: "7 days", label: "last 7 days", lead: "In the last 7 days" },
+  "7d": {
+    button: "7 days",
+    label: "last 7 days",
+    lead: "In the last 7 days",
+    hint: "Counted back from the latest scan",
+  },
   "30d": {
     button: "30 days",
     label: "last 30 days",
     lead: "In the last 30 days",
+    hint: "The tier window, counted back from the latest scan",
   },
-  all: { button: "All time", label: "all time", lead: "Across all scans" },
+  all: {
+    button: "All time",
+    label: "all time",
+    lead: "Across all scans",
+    hint: "Every scan, Cooled accounts included",
+  },
+};
+
+// Triage bands (docs/radar-redesign-plan.md 4.2): a presentation layer over
+// the tiers.
+export const TRIAGE_BAND_LABELS: Record<TriageBand, string> = {
+  act: "Act now",
+  look: "Worth a look",
+  watch: "Watch",
+};
+export const TRIAGE_BAND_RULE: Record<TriageBand, string> = {
+  act: "Super, a confirmed CEO lead, or Hot with an ICP buyer or a strong signal",
+  look: "Hot, or Warm with an ICP buyer, a comment, a strong signal or an open CEO lead",
+  watch: "Everything else with competitor activity",
+};
+export const TRIAGE_STATUS_LABELS: Record<TriageStatus, string> = {
+  open: "Open",
+  snoozed: "Snoozed",
+  done: "Done",
+};
+export const ACTION_KIND_LABELS: Record<ActionKind, string> = {
+  slack_share: "Slack post",
+  brief_share: "Brief",
+  email_draft: "Email draft",
+  email_send: "Email",
+  crm_upsert: "CRM",
+  linkedin_touch: "LinkedIn touch",
+  note: "Note",
+};
+export const ACTION_STATUS_LABELS: Record<ActionStatus, string> = {
+  draft: "Draft",
+  approved: "Approved",
+  sending: "Sending",
+  sent: "Sent",
+  failed: "Failed",
+  unknown: "Unconfirmed",
+  cancelled: "Cancelled",
+  done_manually: "Done",
+};
+export const LINKEDIN_TOUCH_LABELS: Record<LinkedinTouch, string> = {
+  like: "Like the post",
+  comment: "Comment",
+  connect: "Connection note",
+  dm: "Message",
+};
+export const ICP_LEVEL_LABELS: Record<IcpBuyerLevel, string> = {
+  c_level: "C-level",
+  founder: "Founder",
+  vp: "VP",
+  head: "Head of",
+  senior_ic: "Staff/Principal",
+  architect: "Architect",
 };
 
 // 7 days, not 24 hours: scheduled scans run only on RadarSettings.scanDays
@@ -650,7 +781,7 @@ export const QUALITY_STRENGTH_LABELS: Record<1 | 2 | 3, string> = {
 
 export const CEO_LEAD_STATUS_LABELS: Record<CeoLeadStatus, string> = {
   queued: "Queued",
-  digging: "Digging",
+  digging: "Checking reps",
   corroborated: "Confirmed",
   none_found: "No rep found",
   expired: "Expired",

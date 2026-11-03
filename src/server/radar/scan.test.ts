@@ -33,7 +33,6 @@ import {
   reapStaleScans,
   startActivityScan,
   startRosterScan,
-  syncCompetitors,
 } from "./scan";
 import { fakeDb } from "./testing/fake-db";
 import { repUrl, seedCompetitors, seedRep, str } from "./testing/fixtures";
@@ -282,31 +281,99 @@ describe("startRosterScan", () => {
       trigger: "cron",
       now: new Date("2026-10-12T13:10:00Z"),
     });
-    expect(res).toMatchObject({ status: "started", runsPlanned: 4 });
+    // Four queries per active competitor (ten seeded).
+    expect(res).toMatchObject({ status: "started", runsPlanned: 40 });
     expect(fakeDb.tables.radarScan[0]?.slotKey).toBe("roster:2026-W42");
-    const companies = fakeDb.tables.radarApifyRun[0]?.input;
-    expect(companies).toMatchObject({ companyBatchMode: "all_at_once" });
-    expect(JSON.stringify(companies)).toContain(
-      "https://www.linkedin.com/company/pinecone-io",
+    const inputs = JSON.stringify(
+      fakeDb.tables.radarApifyRun.map((r) => r.input),
     );
-  });
-});
-
-describe("syncCompetitors", () => {
-  it("is an idempotent upsert by slug and deactivates removed ones", async () => {
-    fakeDb.seed("radarCompetitor", {
-      slug: "gone",
-      name: "Gone Example",
-      linkedinUrl: "https://www.linkedin.com/company/gone-example",
-      linkedinUniversalName: "gone-example",
-      aliases: [],
+    expect(fakeDb.tables.radarApifyRun[0]?.input).toMatchObject({
+      companyBatchMode: "all_at_once",
     });
-    await syncCompetitors();
-    await syncCompetitors();
-    expect(fakeDb.tables.radarCompetitor).toHaveLength(11);
+    expect(inputs).toContain("https://www.linkedin.com/company/pinecone-io");
+    expect(fakeDb.tables.radarScan[0]?.competitorIds).toEqual([]);
+  });
+
+  it("keeps competitors the table owns and never deactivates them", async () => {
+    const vespa = fakeDb.seed("radarCompetitor", {
+      slug: "vespa",
+      name: "Vespa",
+      linkedinUrl: "https://www.linkedin.com/company/vespa-ai",
+      linkedinUniversalName: "vespa-ai",
+      aliases: ["vespa"],
+      source: "manual",
+    });
+    const res = await startRosterScan({
+      trigger: "cron",
+      now: new Date("2026-10-12T13:10:00Z"),
+    });
+    expect(res).toMatchObject({ status: "started", runsPlanned: 44 });
+    expect(vespa.active).toBe(true);
     expect(
-      fakeDb.tables.radarCompetitor.find((c) => c.slug === "gone")?.active,
-    ).toBe(false);
+      JSON.stringify(fakeDb.tables.radarApifyRun.map((r) => r.input)),
+    ).toContain("https://www.linkedin.com/company/vespa-ai");
+  });
+
+  it("skips the scan when the planned worst case exceeds the roster budget", async () => {
+    fakeDb.seed("radarSettings", { rosterBudgetUsd: 10 });
+    const res = await startRosterScan({
+      trigger: "cron",
+      now: new Date("2026-10-12T13:10:00Z"),
+    });
+    expect(res).toMatchObject({ status: "skipped", reason: "budget_exceeded" });
+    expect(res.status === "skipped" && res.message).toContain("roster budget");
+    expect(fakeDb.tables.radarApifyRun).toHaveLength(0);
+    expect(fakeDb.tables.radarScan[0]?.error).toMatch(/^roster_budget:/);
+  });
+
+  it("a scoped scan covers only the given active competitors, records them, and skips the manual spacing", async () => {
+    const vespa = fakeDb.seed("radarCompetitor", {
+      slug: "vespa",
+      name: "Vespa",
+      linkedinUrl: "https://www.linkedin.com/company/vespa-ai",
+      linkedinUniversalName: "vespa-ai",
+      aliases: ["vespa"],
+      source: "manual",
+    });
+    const now = new Date("2026-10-12T13:10:00Z");
+    // A roster scan that just finished would make an unscoped manual scan
+    // too_soon; the scoped one still runs.
+    fakeDb.seed("radarScan", {
+      kind: "roster",
+      trigger: "manual",
+      slotKey: "roster:manual:earlier",
+      status: "completed",
+      startedAt: new Date(now.getTime() - 5 * 60_000),
+      completedAt: new Date(now.getTime() - 60_000),
+    });
+    const res = await startRosterScan({
+      trigger: "manual",
+      requestedBy: "thomas@hydradb.com",
+      now,
+      competitorIds: [str(vespa.id)],
+    });
+    expect(res).toMatchObject({ status: "started", runsPlanned: 4 });
+    const scan = fakeDb.tables.radarScan.find((r) => r.status === "starting");
+    expect(scan?.competitorIds).toEqual([vespa.id]);
+    const input = JSON.stringify(fakeDb.tables.radarApifyRun[0]?.input);
+    expect(input).toContain("vespa-ai");
+    expect(input).not.toContain("pinecone-io");
+
+    const paused = fakeDb.seed("radarCompetitor", {
+      slug: "paused",
+      name: "Paused",
+      linkedinUrl: "https://www.linkedin.com/company/paused-co",
+      linkedinUniversalName: "paused-co",
+      aliases: [],
+      active: false,
+    });
+    expect(
+      await startRosterScan({
+        trigger: "manual",
+        now: new Date(now.getTime() + 3_600_000),
+        competitorIds: [str(paused.id)],
+      }),
+    ).toMatchObject({ status: "skipped", reason: "no_reps" });
   });
 });
 

@@ -32,11 +32,43 @@ export const env = createEnv({
     // running worker. Unset/"false" = inline execution (current behavior), so
     // prod is unchanged until the worker is deployed and this is set to "true".
     WORKER_QUEUE_ENABLED: z.enum(["true", "false"]).optional(),
+    // The standalone worker re-syncs due Assistant sources and knowledge links
+    // on this interval (minutes). Vercel Hobby crons run once a day, so this
+    // timer is what makes hourly source kinds hourly. "0" turns it off.
+    SOURCES_SWEEP_MINUTES: z.coerce.number().int().min(0).max(1440).optional(),
+    ASSISTANT_BRIEF_ENABLED: z.enum(["true", "false"]).optional(),
+    ASSISTANT_BRIEF_ALLOWED_EMAILS: z.string().optional(),
+    // The Assistant's only write (Gmail reply drafts). Off by default so a
+    // merge never enables a write; the owner turns it on explicitly.
+    ASSISTANT_DRAFTS_ENABLED: z.enum(["true", "false"]).optional(),
+
+    // WhatsApp Cloud API as an Assistant channel. Off unless "true", and even
+    // then only senders in WHATSAPP_ALLOWED_NUMBERS (comma-separated, digits
+    // with country code) are answered: Meta's Business terms bar general-
+    // purpose AI assistants, so this is the owner's own number on the owner's
+    // own Meta app. The app secret checks X-Hub-Signature-256; the verify
+    // token answers Meta's webhook handshake.
+    WHATSAPP_ENABLED: z.enum(["true", "false"]).optional(),
+    WHATSAPP_ACCESS_TOKEN: z.string().optional(),
+    WHATSAPP_PHONE_NUMBER_ID: z.string().optional(),
+    WHATSAPP_APP_SECRET: z.string().min(16).optional(),
+    WHATSAPP_VERIFY_TOKEN: z.string().min(16).optional(),
+    WHATSAPP_ALLOWED_NUMBERS: z.string().optional(),
+    // The business number users message (digits), for the wa.me link button.
+    WHATSAPP_BUSINESS_NUMBER: z.string().optional(),
+    WHATSAPP_GRAPH_VERSION: z.string().optional(),
+
+    // Expo push. Optional: needed only when "enhanced push security" is on for
+    // the Expo project.
+    EXPO_ACCESS_TOKEN: z.string().optional(),
 
     // QStash push scheduling (optional). When set, each cron job's next fire
     // is a precise QStash one-shot message instead of waiting for the daily
     // sweeper; the sweeper stays on as the self-healing backstop. Signing keys
-    // authenticate inbound QStash deliveries.
+    // authenticate inbound QStash deliveries. QSTASH_URL is the account's
+    // regional endpoint (set by the Upstash integration); the default host
+    // only serves eu-central-1 accounts.
+    QSTASH_URL: z.string().url().optional(),
     QSTASH_TOKEN: z.string().optional(),
     QSTASH_CURRENT_SIGNING_KEY: z.string().optional(),
     QSTASH_NEXT_SIGNING_KEY: z.string().optional(),
@@ -126,6 +158,11 @@ export const env = createEnv({
     AUTH_SSO_ONLY: z.enum(["true", "false"]).optional(),
     SSO_VERCEL_CLIENT_ID: z.string().optional(),
     SSO_VERCEL_CLIENT_SECRET: z.string().optional(),
+
+    // Auto-injected by Vercel: this project's production domain (no scheme).
+    // Server-to-server calls back into the app use it, because
+    // NEXT_PUBLIC_APP_URL can name a different host (a legacy or custom one).
+    VERCEL_PROJECT_PRODUCTION_URL: z.string().optional(),
   },
   client: {
     NEXT_PUBLIC_APP_URL: z.string().url(),
@@ -143,6 +180,20 @@ export const env = createEnv({
     DATABASE_URL: process.env.DATABASE_URL,
     REDIS_URL: process.env.REDIS_URL,
     WORKER_QUEUE_ENABLED: process.env.WORKER_QUEUE_ENABLED,
+    SOURCES_SWEEP_MINUTES: process.env.SOURCES_SWEEP_MINUTES,
+    ASSISTANT_BRIEF_ENABLED: process.env.ASSISTANT_BRIEF_ENABLED,
+    ASSISTANT_BRIEF_ALLOWED_EMAILS: process.env.ASSISTANT_BRIEF_ALLOWED_EMAILS,
+    ASSISTANT_DRAFTS_ENABLED: process.env.ASSISTANT_DRAFTS_ENABLED,
+    WHATSAPP_ENABLED: process.env.WHATSAPP_ENABLED,
+    WHATSAPP_ACCESS_TOKEN: process.env.WHATSAPP_ACCESS_TOKEN,
+    WHATSAPP_PHONE_NUMBER_ID: process.env.WHATSAPP_PHONE_NUMBER_ID,
+    WHATSAPP_APP_SECRET: process.env.WHATSAPP_APP_SECRET,
+    WHATSAPP_VERIFY_TOKEN: process.env.WHATSAPP_VERIFY_TOKEN,
+    WHATSAPP_ALLOWED_NUMBERS: process.env.WHATSAPP_ALLOWED_NUMBERS,
+    WHATSAPP_BUSINESS_NUMBER: process.env.WHATSAPP_BUSINESS_NUMBER,
+    WHATSAPP_GRAPH_VERSION: process.env.WHATSAPP_GRAPH_VERSION,
+    EXPO_ACCESS_TOKEN: process.env.EXPO_ACCESS_TOKEN,
+    QSTASH_URL: process.env.QSTASH_URL,
     QSTASH_TOKEN: process.env.QSTASH_TOKEN,
     QSTASH_CURRENT_SIGNING_KEY: process.env.QSTASH_CURRENT_SIGNING_KEY,
     QSTASH_NEXT_SIGNING_KEY: process.env.QSTASH_NEXT_SIGNING_KEY,
@@ -177,6 +228,7 @@ export const env = createEnv({
     AUTH_SSO_ONLY: process.env.AUTH_SSO_ONLY,
     SSO_VERCEL_CLIENT_ID: process.env.SSO_VERCEL_CLIENT_ID,
     SSO_VERCEL_CLIENT_SECRET: process.env.SSO_VERCEL_CLIENT_SECRET,
+    VERCEL_PROJECT_PRODUCTION_URL: process.env.VERCEL_PROJECT_PRODUCTION_URL,
 
     // Client URL resolution:
     //  - dev: derive from PORT so `PORT=3001 pnpm dev` just works
@@ -187,18 +239,17 @@ export const env = createEnv({
     NEXT_PUBLIC_APP_URL:
       process.env.NODE_ENV === "development"
         ? `http://localhost:${process.env.PORT ?? "3000"}`
-        : process.env.NEXT_PUBLIC_APP_URL ??
+        : (process.env.NEXT_PUBLIC_APP_URL ??
           (process.env.VERCEL_PROJECT_PRODUCTION_URL
             ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
             : process.env.VERCEL_URL
               ? `https://${process.env.VERCEL_URL}`
-              : undefined),
+              : undefined)),
   },
   // SKIP_ENV_VALIDATION is for local lint/typecheck without a full .env.
   // Never honour it in production - security-critical secrets like
   // CRON_SECRET and BETTER_AUTH_SECRET must always be present at runtime.
   skipValidation:
-    !!process.env.SKIP_ENV_VALIDATION &&
-    process.env.NODE_ENV !== "production",
+    !!process.env.SKIP_ENV_VALIDATION && process.env.NODE_ENV !== "production",
   emptyStringAsUndefined: true,
 });

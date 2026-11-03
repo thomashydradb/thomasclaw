@@ -129,6 +129,19 @@ export async function loadContextMessages(
     .filter((r) => Array.isArray(r.content) && r.content.length > 0);
 }
 
+// Scheduled runs share one conversation, and a manual Run now can overlap
+// another run there: a task still in flight (its reply row is empty, so
+// already dropped) left its prompt as a dangling user turn, and the next run
+// executed THAT task before its own. A scheduled run sees only answered
+// turns; the run's own prompt is appended after this.
+export function dropUnansweredUserTurns<T extends { role: string }>(
+  rows: T[],
+): T[] {
+  return rows.filter(
+    (row, i) => row.role !== "user" || rows[i + 1]?.role === "assistant",
+  );
+}
+
 type UserContent = Extract<ReconstructedMessage, { role: "user" }>["content"];
 
 export function buildContext(
@@ -180,6 +193,7 @@ const dynamicToolPartSchema = z.object({
   state: z.string(),
   input: z.unknown().optional(),
   output: z.unknown().optional(),
+  errorText: z.string().optional(),
 });
 
 export function reconstructMessages(
@@ -249,7 +263,11 @@ export function reconstructMessages(
         type: "tool-result" as const,
         toolCallId: tc.toolCallId,
         toolName: tc.toolName,
-        output: toToolResultOutput(tc.output),
+        output: toToolResultOutput(
+          tc.state === "output-error"
+            ? { error: tc.errorText ?? "Tool call failed" }
+            : tc.output,
+        ),
       })),
     });
   }

@@ -116,9 +116,69 @@ export const feedFilterSchema = z.enum(FEED_FILTERS);
 export const TIERS = ["super", "hot", "warm", "cooled"] as const;
 export type Tier = (typeof TIERS)[number];
 
-export const RADAR_WINDOWS = ["24h", "7d", "30d", "all"] as const;
+// Dashboard windows (docs/radar-redesign-plan.md R5): "scan" is what the
+// latest finalized activity scan inserted (the same rows as its Slack
+// digest); the day windows count back from that scan's tiersAsOf.
+export const RADAR_WINDOWS = ["scan", "7d", "30d", "all"] as const;
 export type RadarWindow = (typeof RADAR_WINDOWS)[number];
 export const radarWindowSchema = z.enum(RADAR_WINDOWS);
+
+// Triage bands (docs/radar-redesign-plan.md 4.2): a presentation layer over
+// the tiers, computed per read, never stored, never posted to Slack.
+export const TRIAGE_BANDS = ["act", "look", "watch"] as const;
+export type TriageBand = (typeof TRIAGE_BANDS)[number];
+export const triageBandSchema = z.enum(TRIAGE_BANDS);
+
+// Why an account sits where it does in the queue (4.3), by weight.
+export const REASON_KEYS = [
+  "ceo_confirmed",
+  "ceo_checking",
+  "ceo_watch",
+  "multi_competitor",
+  "category",
+  "escalated",
+  "icp_buyer",
+  "icp_fit",
+  "comment",
+  "strong",
+  "reach",
+  "new",
+  "touched",
+] as const;
+export type ReasonKey = (typeof REASON_KEYS)[number];
+
+// Team triage state on an account (docs/radar-redesign-plan.md 6.6).
+export const TRIAGE_STATUSES = ["open", "snoozed", "done"] as const;
+export type TriageStatus = (typeof TRIAGE_STATUSES)[number];
+export const triageStatusSchema = z.enum(TRIAGE_STATUSES);
+
+// The action ledger (docs/radar-redesign-plan.md 6.1, 7.1).
+export const ACTION_KINDS = [
+  "slack_share",
+  "brief_share",
+  "email_draft",
+  "email_send",
+  "crm_upsert",
+  "linkedin_touch",
+  "note",
+] as const;
+export type ActionKind = (typeof ACTION_KINDS)[number];
+export const ACTION_STATUSES = [
+  "draft",
+  "approved",
+  "sending",
+  "sent",
+  "failed",
+  "unknown",
+  "cancelled",
+  "done_manually",
+] as const;
+export type ActionStatus = (typeof ACTION_STATUSES)[number];
+export const RISK_CLASSES = ["r1", "r2", "r3"] as const;
+export type RiskClass = (typeof RISK_CLASSES)[number];
+export const LINKEDIN_TOUCHES = ["like", "comment", "connect", "dm"] as const;
+export type LinkedinTouch = (typeof LINKEDIN_TOUCHES)[number];
+export const linkedinTouchSchema = z.enum(LINKEDIN_TOUCHES);
 
 export const SCAN_KINDS = ["activity", "roster"] as const;
 export type ScanKind = (typeof SCAN_KINDS)[number];

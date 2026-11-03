@@ -44,6 +44,10 @@ describe("buildSystemPrompt", () => {
     ).toMatchSnapshot();
   });
 
+  it("renders the Radar tools section for Radar users", () => {
+    expect(buildSystemPrompt({ ...baseParams, radar: true })).toMatchSnapshot();
+  });
+
   it("renders the session-continuity note with a compaction summary", () => {
     expect(
       buildSystemPrompt({ ...baseParams, hasCompactionSummary: true }),
@@ -91,6 +95,46 @@ describe("buildSystemPrompt", () => {
       expect(prompt).not.toContain("### Continuity");
       expect(prompt).toContain('Always sign off with "Cheers."');
       expect(prompt).toContain("You are terse.");
+    });
+
+    it("makes HydraDB memory the default on every run with memory on", () => {
+      const prompt = buildSystemPrompt({ ...baseParams, hydra: true });
+      expect(prompt).toContain("HydraDB memory is on for every run");
+    });
+
+    it("swaps the memory docs for the opt-out note when the request said so", () => {
+      const prompt = buildSystemPrompt({
+        ...baseParams,
+        hydra: true,
+        memoryOptOut: true,
+      });
+      expect(prompt).toContain("Memory is off for this request");
+      expect(prompt).not.toContain("### memory_save");
+      expect(prompt).not.toContain("### Continuity");
+      expect(prompt).not.toContain("HydraDB memory is on for every run");
+    });
+
+    it("tells the model to search memory itself when recall failed", () => {
+      const failed = buildSystemPrompt({
+        ...baseParams,
+        hydra: true,
+        recallFailed: true,
+      });
+      expect(failed).toContain("Memory recall failed");
+      for (const params of [
+        { ...baseParams, hydra: true, recallFailed: true, incognito: true },
+        { ...baseParams, hydra: true, recallFailed: true, memoryOptOut: true },
+        {
+          ...baseParams,
+          hydra: true,
+          recallFailed: true,
+          relevantMemories: ["Prefers short replies"],
+        },
+      ]) {
+        expect(buildSystemPrompt(params)).not.toContain(
+          "Memory recall failed",
+        );
+      }
     });
 
     it("says memory is unavailable without HydraDB, the only memory store", () => {

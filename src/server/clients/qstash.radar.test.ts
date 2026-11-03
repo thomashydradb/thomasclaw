@@ -63,9 +63,7 @@ describe("upsertQstashSchedule", () => {
       }),
     ).resolves.toEqual({ scheduleId: "radar-tick" });
     const { url, init, headers } = call(0);
-    expect(url).toBe(
-      `https://qstash.upstash.io/v2/schedules/${encodeURIComponent(DEST)}`,
-    );
+    expect(url).toBe(`https://qstash.upstash.io/v2/schedules/${DEST}`);
     expect(init.method).toBe("POST");
     expect(headers.get("Authorization")).toBe("Bearer qstash_test_token");
     expect(headers.get("Upstash-Cron")).toBe("*/10 * * * *");
@@ -123,13 +121,28 @@ describe("publishQstashMessage", () => {
       }),
     ).resolves.toEqual({ messageId: "msg_1" });
     const { url, headers } = call(0);
-    expect(url).toBe(
-      `https://qstash.upstash.io/v2/publish/${encodeURIComponent(DEST)}`,
-    );
+    expect(url).toBe(`https://qstash.upstash.io/v2/publish/${DEST}`);
     expect(headers.get("Upstash-Not-Before")).toBe(
       String(Math.floor(notBefore.getTime() / 1000)),
     );
     expect(headers.get("Upstash-Deduplication-Id")).toBe("radar-tick-1");
+  });
+
+  it("sanitizes the dedupe id and forwards custom headers", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ messageId: "msg_2" }));
+    await publishQstashMessage({
+      destination: DEST,
+      body: "{}",
+      deduplicationId: "chat:conv_1:1700000000000:2",
+      forwardHeaders: { Authorization: "Bearer cron-secret" },
+    });
+    const { headers } = call(0);
+    expect(headers.get("Upstash-Deduplication-Id")).toBe(
+      "chat-conv_1-1700000000000-2",
+    );
+    expect(headers.get("Upstash-Forward-Authorization")).toBe(
+      "Bearer cron-secret",
+    );
   });
 
   it("returns null when QStash is not enabled or the call fails", async () => {

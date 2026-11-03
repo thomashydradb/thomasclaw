@@ -18,6 +18,7 @@ enum MessageSource {
   web
   telegram
   cron
+  whatsapp
 }
 
 enum MessageType {
@@ -42,6 +43,10 @@ model User {
   accounts        Account[]
   instances       ComposioClawInstance[]
   onboardingState OnboardingState?
+  officeFeed      OfficeFeed?
+  agentPasses     OfficeAgentPass[]
+  spacesOwned     OfficeSpace[]
+  spaceSeats      OfficeSpaceMember[]
 
   @@unique([email])
   @@map("user")
@@ -95,6 +100,26 @@ model Verification {
   @@map("verification")
 }
 
+// Better Auth device authorization (RFC 8628), the native app's sign-in: the
+// app shows a code, the user approves it on the web at /device, and the app
+// polls for a session token it sends as a bearer header from then on.
+model DeviceCode {
+  id              String    @id
+  deviceCode      String    @unique
+  userCode        String
+  userId          String?
+  expiresAt       DateTime
+  // pending | approved | denied
+  status          String
+  lastPolledAt    DateTime?
+  pollingInterval Int?
+  clientId        String?
+  scope           String?
+
+  @@index([userCode])
+  @@map("device_code")
+}
+
 model ComposioClawInstance {
   id     String @id @default(cuid())
   userId String @unique
@@ -135,14 +160,18 @@ model ComposioClawInstance {
   activeConversationId String?
 
   // Telegram linking
+  // Route linked Telegram messages into the Assistant thread instead of the
+  // plain "Telegram" conversation. Set only through the gated Assistant UI.
+  assistantTelegram Boolean @default(false)
+
   telegramChatId             String?   @unique
   telegramLinkToken          String?   @unique
   telegramLinkTokenExpiresAt DateTime?
 
   // Agent identity, stored as text
-  soulPrompt      String?
-  identityPrompt  String?
-  userPrompt      String?
+  soulPrompt     String?
+  identityPrompt String?
+  userPrompt     String?
 
   // Context compaction
   compactionCount       Int       @default(0)
@@ -158,22 +187,46 @@ model ComposioClawInstance {
 
   // Set once the instance's legacy Neon memories have been copied into HydraDB,
   // which is now the only memory store.
-  hydraMemoryMigratedAt DateTime?
+  hydraMemoryMigratedAt      DateTime?
   // Last legacy row id copied so far, so an interrupted copy resumes instead
   // of starting over.
   hydraMemoryMigrationCursor String?
 
-  messages        Message[]
-  memories        Memory[]
-  cronJobs        CronJob[]
-  personalities   Personality[]
-  conversations   Conversation[]
-  memoryBuckets   MemoryBucket[]
-  customModels    CustomModel[]
-  skills          Skill[]
-  mcpServers      McpServer[]
-  generatedImages GeneratedImage[]
-  knowledgeSources KnowledgeSource[]
+  // Assistant meeting prep: the user's explicit consent to send today's event
+  // details and matching mail excerpts to the provider behind this model id.
+  // Prep refuses to run while the selected model differs from the consented
+  // one, so a model change re-asks.
+  assistantPrepConsentAt    DateTime?
+  assistantPrepConsentModel String?
+
+  // Bot Office smoke break (docs/bot-office.md): the agents' nightly free
+  // time at the dumpster, where they argue about the business. On by
+  // default; the morning email goes to the account's address.
+  smokeBreakEnabled Boolean @default(true)
+  smokeBreakEmail   Boolean @default(true)
+
+  // Assistant inbox sorting: consent to send each brief message's sender,
+  // recipients, subject and Gmail snippet to the provider behind this model
+  // id. The brief sorts with rules only while the selected model differs.
+  assistantSortingConsentAt    DateTime?
+  assistantSortingConsentModel String?
+
+  messages          Message[]
+  memories          Memory[]
+  cronJobs          CronJob[]
+  personalities     Personality[]
+  conversations     Conversation[]
+  memoryBuckets     MemoryBucket[]
+  customModels      CustomModel[]
+  skills            Skill[]
+  mcpServers        McpServer[]
+  generatedImages   GeneratedImage[]
+  knowledgeSources  KnowledgeSource[]
+  assistantSources  AssistantSource[]
+  channelIdentities ChannelIdentity[]
+  channelLinkCodes  ChannelLinkCode[]
+  pushDevices       PushDevice[]
+  smokeBreaks       OfficeSmokeBreak[]
 
   @@index([userId])
   @@map("composio_claw_instance")
@@ -246,6 +299,9 @@ model McpServer {
   instanceId String
   label      String
   url        String
+  // Encrypted JSON map of request headers (bearer token / API key) sent on
+  // every call to the server. Null when the server needs none.
+  headers    String?
   createdAt  DateTime @default(now())
   updatedAt  DateTime @updatedAt
 
@@ -313,10 +369,203 @@ model KnowledgeSource {
   @@map("composio_claw_knowledge_source")
 }
 
+// Assistant source monitoring: one row per (instance, connected account,
+// source kind) the user explicitly enabled. Content never lives here - it is
+// ingested into the instance's HydraDB collection under stable ids; this row
+// holds the checkpoint, the lock and the status the UI shows.
+model AssistantSource {
+  id                  String    @id @default(cuid())
+  instanceId          String
+  toolkitSlug         String
+  // Composio connected account the reads are bound to. A sync refuses to run
+  // when the account is no longer active for this user (revoked).
+  connectedAccountId  String
+  // Source kind from the adapter registry, e.g. "gmail_mail",
+  // "googlecalendar_events".
+  kind                String
+  // active | paused | revoked | disconnected
+  status              String    @default("active")
+  backfillDays        Int       @default(7)
+  // Adapter-specific exclusions (labels, senders, domains).
+  exclusions          Json?
+  // Adapter-specific cursor. Advanced only after the page it covers is
+  // durably recorded, so a killed sync resumes instead of skipping.
+  checkpoint          Json?
+  backfillCompletedAt DateTime?
+  recordCount         Int       @default(0)
+
+  // Sync claim, same shape as CronJob: a stale lock (>10 min) is reclaimed.
+  syncLockedAt      DateTime?
+  syncLockedBy      String?
+  lastSyncStartedAt DateTime?
+  // Last sync that finished without an error.
+  lastSyncedAt      DateTime?
+  lastError         String?
+  lastErrorAt       DateTime?
+  // Composio trigger instance id when a change feed is subscribed.
+  triggerId         String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  instance ComposioClawInstance    @relation(fields: [instanceId], references: [id], onDelete: Cascade)
+  records  AssistantSourceRecord[]
+  runs     AssistantSyncRun[]
+
+  @@unique([instanceId, connectedAccountId, kind])
+  @@index([status, lastSyncedAt])
+  @@map("assistant_source")
+}
+
+// Dedup ledger for ingested source records: the provider's stable id, the
+// version/hash we last wrote, and the HydraDB id it lives under. No content.
+model AssistantSourceRecord {
+  id            String    @id @default(cuid())
+  sourceId      String
+  instanceId    String
+  externalId    String
+  hydraId       String
+  version       String
+  contentHash   String
+  title         String
+  url           String?
+  occurredAt    DateTime?
+  // queued | processing | completed | failed | deleted
+  status        String    @default("queued")
+  // Set when the provider reported the item gone (or the source was revoked)
+  // and HydraDB has not yet confirmed the strict delete.
+  deletePending Boolean   @default(false)
+  deletedAt     DateTime?
+  error         String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  source AssistantSource @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+
+  @@unique([sourceId, externalId])
+  @@index([sourceId, deletePending])
+  @@index([instanceId, occurredAt(sort: Desc)])
+  @@map("assistant_source_record")
+}
+
+// One row per sync attempt, so the UI can show honest outcomes.
+model AssistantSyncRun {
+  id         String    @id @default(cuid())
+  sourceId   String
+  instanceId String
+  // manual | cron | webhook
+  trigger    String
+  // running | succeeded | partial | failed
+  status     String    @default("running")
+  startedAt  DateTime  @default(now())
+  finishedAt DateTime?
+  fetched    Int       @default(0)
+  ingested   Int       @default(0)
+  unchanged  Int       @default(0)
+  deleted    Int       @default(0)
+  failed     Int       @default(0)
+  error      String?
+
+  source AssistantSource @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+
+  @@index([sourceId, startedAt(sort: Desc)])
+  @@map("assistant_sync_run")
+}
+
+// A user's identity on an outside messaging channel (WhatsApp). A link code
+// sent from the channel creates it pending; only after the user confirms it
+// on the web does it route messages into the Assistant thread.
+model ChannelIdentity {
+  id             String    @id @default(cuid())
+  instanceId     String
+  // whatsapp
+  kind           String
+  // The channel's user id: for WhatsApp the sender's wa_id (digits only).
+  externalUserId String
+  // Masked for display, e.g. "+44 •••• 123".
+  displayHint    String
+  // pending | active | revoked
+  status         String    @default("pending")
+  linkedAt       DateTime?
+  lastInboundAt  DateTime?
+  revokedAt      DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  instance ComposioClawInstance @relation(fields: [instanceId], references: [id], onDelete: Cascade)
+
+  @@unique([kind, externalUserId])
+  @@index([instanceId, kind])
+  @@map("assistant_channel_identity")
+}
+
+// Single-use link codes for ChannelIdentity. Only a hash is stored; the code
+// is shown once on the web.
+model ChannelLinkCode {
+  id         String    @id @default(cuid())
+  instanceId String
+  kind       String
+  // sha256 of kind + code.
+  codeHash   String    @unique
+  expiresAt  DateTime
+  usedAt     DateTime?
+  createdAt  DateTime  @default(now())
+
+  instance ComposioClawInstance @relation(fields: [instanceId], references: [id], onDelete: Cascade)
+
+  @@index([instanceId, kind])
+  @@map("assistant_channel_link_code")
+}
+
+// Inbound channel messages, recorded before the webhook ACKs. The unique
+// (source, externalId) turns a provider retry into a no-op in Postgres, so
+// dedupe holds without Redis. No message text is stored.
+model InboundEvent {
+  id         String   @id @default(cuid())
+  // whatsapp
+  source     String
+  // The provider's message id (WhatsApp wamid).
+  externalId String
+  // The sender's channel id; failed link attempts are counted per sender.
+  senderId   String
+  // received | ignored | link_pending | link_failed | unlinked_sender | routed
+  status     String   @default("received")
+  createdAt  DateTime @default(now())
+
+  @@unique([source, externalId])
+  @@index([source, senderId, status, createdAt])
+  @@map("assistant_inbound_event")
+}
+
+// Native app installs that receive push notifications (Expo push tokens),
+// registered under an authenticated session. A token belongs to whoever
+// registered it last; a DeviceNotRegistered answer from Expo revokes it.
+model PushDevice {
+  id         String    @id @default(cuid())
+  instanceId String
+  // expo
+  kind       String    @default("expo")
+  token      String    @unique
+  // ios | android
+  platform   String
+  deviceName String?
+  lastSeenAt DateTime  @default(now())
+  revokedAt  DateTime?
+  createdAt  DateTime  @default(now())
+
+  instance ComposioClawInstance @relation(fields: [instanceId], references: [id], onDelete: Cascade)
+
+  @@index([instanceId, revokedAt])
+  @@map("assistant_push_device")
+}
+
 model Conversation {
   id         String @id @default(cuid())
   instanceId String
   title      String @default("New chat")
+  // "chat" (default) or "assistant": the one Assistant thread shared by web
+  // and Telegram, which runs with the Assistant's restricted tool set.
+  kind       String @default("chat")
 
   // Last personality used in this session, so a mid-conversation switch can be
   // detected and the new voice forced against the established tone.
@@ -407,6 +656,13 @@ model Memory {
 model CronJob {
   id         String    @id @default(cuid())
   instanceId String
+  // "agent" (a prompt the agent runs in "Scheduled tasks"),
+  // "assistant_brief" (the daily brief, run in the Assistant thread),
+  // "office_smoke_break" (the owner's nightly free time) or
+  // "office_space_smoke_break" (a space's, on the space owner's instance).
+  kind       String    @default("agent")
+  // The space a space smoke break belongs to (docs/bot-office.md, Spaces).
+  spaceId    String?
   expression String
   prompt     String
   timezone   String    @default("UTC")
@@ -431,6 +687,7 @@ model CronJob {
   runs     CronRun[]
 
   @@index([instanceId, nextRunAt])
+  @@index([spaceId])
   @@map("composio_claw_cron_job")
 }
 
@@ -459,21 +716,21 @@ model CronRun {
 }
 
 model OnboardingState {
-  id             String   @id @default(cuid())
-  userId         String   @unique
+  id              String   @id @default(cuid())
+  userId          String   @unique
   currentStep     String
   name            String   @default("")
   writingStyle    String? // the professional/primary voice
   funWritingStyle String? // the second, fun voice
   personality     String?
   emoji           String?
-  lore           String   @default("") @db.Text
-  anthropicModel String   @default("house/kimi-k3")
+  lore            String   @default("") @db.Text
+  anthropicModel  String   @default("house/kimi-k3")
   // Set by Settings -> "Re-run setup": the dashboard shows the wizard again
   // (answers above are preserved) even though the instance already exists.
-  redoRequested Boolean  @default(false)
-  createdAt      DateTime @default(now())
-  updatedAt      DateTime @updatedAt
+  redoRequested   Boolean  @default(false)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -505,6 +762,7 @@ model RadarSettings {
   activityMaxItemsPerProfile Int       @default(10) // reactions/comments actor maxItems (per profile)
   activityBatchSize          Int       @default(50) // profiles per activity run
   scanBudgetUsd              Float     @default(8) // worst-case spend per activity scan
+  rosterBudgetUsd            Float     @default(60) // worst-case spend per roster scan (four employees queries per competitor); over it the scan is skipped
   monthlyBudgetUsd           Float     @default(400) // month-to-date Apify spend ceiling
   enrichMaxPersonsPerScan    Int       @default(300)
   publishMaxAgeHours         Int       @default(72) // older publishable signals are skipped, not posted
@@ -525,6 +783,15 @@ model RadarSettings {
   qualityRecheckCompletedAt  DateTime?
   heldSignalsReleasedAt      DateTime? // last "Post held signals" press (baseline rows judged signal)
   qualityJudgePausedUntil    DateTime? // the judge's circuit breaker: consecutive failures pause every quality pass's model calls until then
+  // HydraDB sync (docs/competitor-radar.md 10): every radar_* row is mirrored
+  // into the shared "radar" HydraDB collection by updatedAt watermark, one
+  // cursor per entity ({ entity: { at, id } }), under a lease the tick holds.
+  hydraSyncCursors           Json      @default("{}")
+  hydraSyncLockedAt          DateTime?
+  hydraSyncLockedBy          String?
+  hydraSyncedAt              DateTime? // last sync pass that finished with nothing left behind
+  hydraSyncError             String?
+  hydraSyncErrorAt           DateTime?
   updatedByEmail             String?
   createdAt                  DateTime  @default(now())
   updatedAt                  DateTime  @updatedAt
@@ -532,8 +799,10 @@ model RadarSettings {
   @@map("radar_settings")
 }
 
-// A tracked competitor. Upserted by slug from src/server/radar/config.ts at
-// the start of every scan. linkedinCompanyId is learned from roster results
+// A tracked competitor. The table is the source of truth: the list in
+// src/server/radar/config.ts is only seeded (insert-if-missing) at the start
+// of a scan, and competitors are added, edited and paused from Settings or by
+// the agent. linkedinCompanyId is learned from roster results
 // (currentPositions[].companyId) and is used to recognise competitor authors.
 model RadarCompetitor {
   id                    String   @id @default(cuid())
@@ -543,16 +812,56 @@ model RadarCompetitor {
   linkedinUniversalName String   @unique // company slug, e.g. "pinecone-io"
   linkedinCompanyId     String?  @unique // numeric LinkedIn company id, learned
   aliases               String[] // lower-case name aliases
-  active                Boolean  @default(true)
+  active                Boolean  @default(true) // false = paused: no roster or activity scans, reps and history kept
+  source                String   @default("seed") // "seed" (config.ts) | "manual" (Settings) | "agent"
+  addedByEmail          String?
+  notes                 String?
+  pausedAt              DateTime?
+  pausedByEmail         String?
+  rosterRefreshedAt     DateTime? // last roster scan that covered this competitor and finished
   createdAt             DateTime @default(now())
   updatedAt             DateTime @updatedAt
 
-  reps      RadarRep[]
-  signals   RadarSignal[]
-  repEvents RadarRepEvent[]
-  ceoLeads  RadarCeoLead[]
+  reps       RadarRep[]
+  signals    RadarSignal[]
+  repEvents  RadarRepEvent[]
+  ceoLeads   RadarCeoLead[]
+  categories RadarCompetitorCategory[]
 
   @@map("radar_competitor")
+}
+
+// A competitor category (docs/radar-competitors-plan.md C4): a team-made
+// classification such as "Memory Company" or "Graph Database". Filters the
+// queue, feed and reps, names the competitor kind in reason chips and tags
+// the competitor's HydraDB document. Created from the competitor dialogs or
+// the Manage categories sheet; deleting one only detaches it.
+model RadarCategory {
+  id             String   @id @default(cuid())
+  slug           String   @unique // "memory-company"
+  label          String // "Memory Company"
+  description    String?
+  color          String? // CategoryColor: "chart-1" .. "chart-5"
+  createdByEmail String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  competitors RadarCompetitorCategory[]
+
+  @@map("radar_category")
+}
+
+model RadarCompetitorCategory {
+  competitorId String
+  categoryId   String
+  createdAt    DateTime @default(now())
+
+  competitor RadarCompetitor @relation(fields: [competitorId], references: [id], onDelete: Cascade)
+  category   RadarCategory   @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+
+  @@id([competitorId, categoryId])
+  @@index([categoryId])
+  @@map("radar_competitor_category")
 }
 
 // A sales-facing person at a competitor. Created by the weekly roster refresh
@@ -604,14 +913,14 @@ model RadarRep {
 // Audit trail of every rep lifecycle change, automatic or manual. Roster
 // changes are posted to Slack in the roster digest (section 7.3).
 model RadarRepEvent {
-  id         String   @id @default(cuid())
-  repId      String
-  type       String // RepEventType: "joined" | "departed" | "role_changed" | "out_of_scope" | "excluded" | "restored" | "ceo_changed"
-  fromValue  String? // previous status / role / title / "ceo" ...
-  toValue    String? // new status / role / title / company joined ...
-  at         DateTime @default(now())
-  source     String // "auto" | "manual"
-  actorEmail String? // manual changes
+  id           String   @id @default(cuid())
+  repId        String
+  type         String // RepEventType: "joined" | "departed" | "role_changed" | "out_of_scope" | "excluded" | "restored" | "ceo_changed"
+  fromValue    String? // previous status / role / title / "ceo" ...
+  toValue      String? // new status / role / title / company joined ...
+  at           DateTime @default(now())
+  source       String // "auto" | "manual"
+  actorEmail   String? // manual changes
   scanId       String? // roster scan that produced an automatic change
   competitorId String? // the competitor the change is about, at the time (a move writes departed under the old one, joined under the new one)
   createdAt    DateTime @default(now())
@@ -718,16 +1027,34 @@ model RadarCompany {
   alertClaimToken   String? // "esc_<cuid>" of the open escalation message; null = no open claim
   alertClaimedAt    DateTime? // lease start
   alertSendingAt    DateTime? // written immediately before the Composio call
+  // Team triage state (docs/radar-redesign-plan.md 6.6): null = open.
+  triageStatus      String? // "snoozed" | "done"
+  snoozedUntil      DateTime?
+  triageUpdatedAt   DateTime? // when the status was last set; "done" lifts when newer activity arrives
+  triageByEmail     String?
+  ownerEmail        String? // the Radar user working the account
+  // Account mark (docs/radar-marks.md): a permanent team decision such as
+  // "in_crm" or "acted_on". A marked account is hidden from the queue, the
+  // feed, the brief and Slack for good (new activity never resurfaces it)
+  // until someone clears the mark. Its signals are still stored and tiered.
+  markedAs          String? // AccountMark: "in_crm" | "acted_on" | "customer" | "not_a_fit"
+  markedAt          DateTime?
+  markedByEmail     String?
+  markNote          String?
+  markSource        String? // "manual" | "bulk" | "crm_match" | "agent"
+  crmRef            String? // the CRM record matched when marked from HubSpot, e.g. "hubspot:12345"
   createdAt         DateTime  @default(now())
   updatedAt         DateTime  @updatedAt
 
   persons  RadarPerson[]
   signals  RadarSignal[]
   ceoLeads RadarCeoLead[]
+  actions  RadarAction[]
 
   @@index([tier, lastSignalAt(sort: Desc)])
   @@index([lastSignalAt(sort: Desc)])
   @@index([alertClaimToken])
+  @@index([markedAs])
   @@map("radar_company")
 }
 
@@ -814,6 +1141,7 @@ model RadarScan {
   kind             String // "activity" | "roster"
   trigger          String // "cron" | "qstash" | "manual" | "catchup"
   slotKey          String    @unique // "activity:2026-10-14" (one per PT date; older rows "activity:<date>:am|pm") | "roster:2026-W42" | "<kind>:manual:<iso>"
+  competitorIds    String[]  @default([]) // roster scans: the competitors this scan covered; empty = every competitor active at start
   status           String    @default("starting") // "starting" | "running" | "enriching" | "finalizing" | "completed" | "partial" | "failed"
   statusChangedAt  DateTime  @default(now())
   requestedBy      String? // email for manual scans
@@ -967,6 +1295,44 @@ model RadarCeoLead {
   @@map("radar_ceo_lead")
 }
 
+// Radar's action ledger (docs/radar-redesign-plan.md 6, 7.1): one row per
+// draft, approval and send, with Radar's claim -> sendingAt -> confirm-or-
+// release protocol. Column names follow the Assistant plan's AssistantAction
+// so a later move is a copy.
+model RadarAction {
+  id             String    @id @default(cuid())
+  companyId      String? // null for a brief share (not about one account)
+  personId       String? // RadarPerson
+  leadId         String? // RadarCeoLead
+  kind           String // "slack_share" | "brief_share" | "email_draft" | "email_send" | "crm_upsert" | "linkedin_touch" | "note"
+  riskClass      String // "r1" (draft) | "r2" (private write) | "r3" (outward send)
+  status         String // "draft" | "approved" | "sending" | "sent" | "failed" | "unknown" | "cancelled" | "done_manually"
+  payload        Json // kind-specific, validated with zod on read (action-payloads.ts)
+  previewHash    String? // sha256 of the rendered preview the user approved
+  summary        String // one line for History
+  actorUserId    String // app User.id of the Radar user who owns the action (their Composio connections send)
+  actorEmail     String
+  conversationId String? // the Radar conversation a draft came from
+  draftedByRunId String?
+  supersedesId   String?
+  approvedAt     DateTime?
+  claimToken     String? // "act_<cuid>" of the open execution; null = not executing
+  claimedAt      DateTime?
+  sendingAt      DateTime? // written immediately before the Composio call
+  sentAt         DateTime?
+  externalId     String? // Slack ts, Gmail draft id, HubSpot object id
+  error          String?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  company RadarCompany? @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId, createdAt(sort: Desc)])
+  @@index([status, claimToken])
+  @@index([actorUserId, createdAt(sort: Desc)])
+  @@map("radar_action")
+}
+
 // LLM judge verdict cache (docs/competitor-radar.md 4.9): one row per
 // (post, author), so a post several reps engaged with is judged once, and a
 // re-check never pays twice. "actions" fingerprints the comments and CEO
@@ -1014,4 +1380,210 @@ model RadarJudgeCall {
 
   @@index([createdAt])
   @@map("radar_judge_call")
+}
+
+// Bot Office (docs/bot-office.md): an outside agent platform (Grok Bot) that
+// pushes its bots' status snapshot to POST /api/office/feed. One feed per
+// user. The bearer token is stored only as its sha256 hash; the latest
+// validated snapshot replaces the previous one (operational status, not
+// knowledge: the bots' text is mirrored into the user's HydraDB collection).
+model OfficeFeed {
+  id          String    @id @default(cuid())
+  userId      String    @unique
+  // The name of the agent that last pushed (its pass's name).
+  name        String    @default("Grok Bot")
+  // Normalized snapshot (officeFeedSnapshot), validated again on read.
+  snapshot    Json?
+  // The snapshot's own generatedAt, when it sent a valid one.
+  generatedAt DateTime?
+  receivedAt  DateTime?
+  pushCount   Int       @default(0)
+  // Items the agent has pushed into the owner's memory (POST
+  // /api/office/memory): messages, routine results, documents, failures.
+  memoryCount  Int       @default(0)
+  lastMemoryAt DateTime?
+  // Why the last rejected push was rejected (bad JSON, schema, too large).
+  lastError   String?
+  lastErrorAt DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("office_feed")
+}
+
+// One nightly (or manual) smoke break: who took part, the whole
+// conversation, the judge's top ideas, and whether the morning email went
+// out. Content lives here because the user reads it back on the Office
+// page; HydraDB gets a copy as knowledge.
+model OfficeSmokeBreak {
+  id           String    @id @default(cuid())
+  instanceId   String
+  // Set for a space's smoke break (run on the space owner's instance).
+  spaceId      String?
+  // Local date in the user's timezone, "YYYY-MM-DD".
+  dayKey       String
+  trigger      String    @default("schedule") // "schedule" | "manual"
+  status       String    @default("running") // "running" | "succeeded" | "failed"
+  startedAt    DateTime  @default(now())
+  finishedAt   DateTime?
+  participants Json
+  transcript   Json?
+  ideas        Json?
+  // { quiet: { [participantId]: reason } } - who couldn't speak and why.
+  notes        Json?
+  emailTo      String?
+  emailSentAt  DateTime?
+  emailError   String?
+  error        String?
+  inputTokens  Int       @default(0)
+  outputTokens Int       @default(0)
+
+  instance ComposioClawInstance @relation(fields: [instanceId], references: [id], onDelete: Cascade)
+
+  @@index([instanceId, startedAt(sort: Desc)])
+  @@index([spaceId, startedAt(sort: Desc)])
+  @@map("office_smoke_break")
+}
+
+// --- Spaces (docs/bot-office.md, Spaces) -----------------------------------
+//
+// A space is a shared brain for a few people: each member seats bots from
+// their own office in it, shares memory into its own HydraDB collection and
+// gets its smoke break's ideas. Human chat is never shared. Neon holds the
+// membership, the seats, the ids of what the collection holds and the log;
+// never the shared content.
+
+model OfficeSpace {
+  id                String   @id @default(cuid())
+  name              String
+  ownerUserId       String
+  smokeBreakEnabled Boolean  @default(true)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  owner   User                @relation(fields: [ownerUserId], references: [id], onDelete: Cascade)
+  members OfficeSpaceMember[]
+  invites OfficeSpaceInvite[]
+  seats   OfficeSpaceSeat[]
+  items   OfficeSpaceItem[]
+  events  OfficeSpaceEvent[]
+
+  @@index([ownerUserId])
+  @@map("office_space")
+}
+
+model OfficeSpaceMember {
+  id         String   @id @default(cuid())
+  spaceId    String
+  userId     String
+  role       String   @default("member") // "owner" | "member"
+  // The morning email with the space's ideas, from the member's own Gmail.
+  emailIdeas Boolean  @default(true)
+  joinedAt   DateTime @default(now())
+
+  space OfficeSpace @relation(fields: [spaceId], references: [id], onDelete: Cascade)
+  user  User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([spaceId, userId])
+  @@index([userId])
+  @@map("office_space_member")
+}
+
+// Single-use, tied to one email, valid for 7 days. Only the hash is stored.
+model OfficeSpaceInvite {
+  id         String    @id @default(cuid())
+  spaceId    String
+  email      String
+  codeHash   String    @unique
+  codeHint   String
+  invitedBy  String
+  createdAt  DateTime  @default(now())
+  expiresAt  DateTime
+  acceptedAt DateTime?
+  acceptedBy String?
+  revokedAt  DateTime?
+
+  space OfficeSpace @relation(fields: [spaceId], references: [id], onDelete: Cascade)
+
+  @@index([spaceId])
+  @@map("office_space_invite")
+}
+
+// A bot from a member's own office, shown in the space. Seating shows the
+// bot (name, status, a headline the owner writes); shareWork additionally
+// lets its reported lines flow into the space's memory.
+model OfficeSpaceSeat {
+  id        String   @id @default(cuid())
+  spaceId   String
+  userId    String
+  botId     String
+  headline  String?
+  shareWork Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  space OfficeSpace @relation(fields: [spaceId], references: [id], onDelete: Cascade)
+
+  @@unique([spaceId, userId, botId])
+  @@index([userId])
+  @@map("office_space_seat")
+}
+
+// The ids of what the space's HydraDB collection holds, with who put each
+// there, so "delete what I shared" and account deletion work. No content.
+model OfficeSpaceItem {
+  id        String   @id @default(cuid())
+  spaceId   String
+  hydraId   String
+  kind      String // "share" | "bot_line" | "task_result" | "smoke_break"
+  userId    String
+  botId     String?
+  label     String
+  createdAt DateTime @default(now())
+
+  space OfficeSpace @relation(fields: [spaceId], references: [id], onDelete: Cascade)
+
+  @@unique([spaceId, hydraId])
+  @@index([spaceId, createdAt(sort: Desc)])
+  @@index([userId])
+  @@map("office_space_item")
+}
+
+// The Space log: every join, seat, share, delete and agent read.
+model OfficeSpaceEvent {
+  id        String   @id @default(cuid())
+  spaceId   String
+  userId    String?
+  kind      String
+  label     String
+  createdAt DateTime @default(now())
+
+  space OfficeSpace @relation(fields: [spaceId], references: [id], onDelete: Cascade)
+
+  @@index([spaceId, createdAt(sort: Desc)])
+  @@map("office_space_event")
+}
+
+// The agent pass: the one credential an outside agent uses to report its
+// status (and, later, read). Shown once; only the hash is stored; expires
+// after 90 days without use; revocable in one click.
+model OfficeAgentPass {
+  id         String    @id @default(cuid())
+  userId     String
+  name       String
+  tokenHash  String    @unique
+  tokenHint  String
+  scopes     String[]  @default(["report"])
+  useCount   Int       @default(0)
+  lastUsedAt DateTime?
+  expiresAt  DateTime
+  revokedAt  DateTime?
+  createdAt  DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("office_agent_pass")
 }

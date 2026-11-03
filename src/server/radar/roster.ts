@@ -3,6 +3,7 @@ import "server-only";
 import type { Prisma } from "~/generated/prisma/client";
 import { db } from "~/server/clients/db";
 import type { SlackMessage } from "~/server/clients/radar-slack";
+import { categoriesByCompetitor } from "./categories";
 import { matchCompetitor, type CompetitorMatcher } from "./companies";
 import { RADAR_ROSTER, TRACKED_ROLE_LABELS } from "./config";
 import { loadCompetitorMatchers, type IngestCtx } from "./ingest";
@@ -22,6 +23,7 @@ import {
   sameProfileUrl,
 } from "./linkedin";
 import { normalizeProfileItem, normalizeRosterItem } from "./normalize";
+import { APIFY_PLAN_LIMIT, countPlanRefusedRuns } from "./plan-limit";
 import {
   isTruncatedRosterRun,
   summarizeRosterTruncation,
@@ -30,7 +32,11 @@ import {
 import { radarDashboardUrl } from "./runtime";
 import { isUniqueViolation } from "./runs";
 import { rosterSlot } from "./scan-slots";
-import { buildRosterMessages, type RosterChangeItem } from "./slack-format";
+import {
+  buildRosterMessages,
+  type NewCompetitorItem,
+  type RosterChangeItem,
+} from "./slack-format";
 import {
   REP_EVENT_TYPES,
   REP_STATUSES,
@@ -574,7 +580,8 @@ async function truncatedRosterCompetitors(
 }
 
 // Active reps missing from this roster scan, re-checked with the profile
-// scraper. Only when EVERY roster run SUCCEEDED (a failed run must never cause
+// scraper. Only the competitors the scan covered (scan.competitorIds; empty =
+// all), only when EVERY roster run SUCCEEDED (a failed run must never cause
 // removals), never for competitors a TRUNCATED roster run searched (the Apify
 // free plan caps the employees search at 25 per run: the people it did not
 // return are not missing), and only for competitors that had at least one rep
@@ -585,9 +592,12 @@ export async function selectRecheckCandidates(
 ): Promise<Array<{ id: string; linkedinUrl: string }>> {
   const scan = await db.radarScan.findUnique({
     where: { id: scanId },
-    select: { id: true, kind: true, startedAt: true },
+    select: { id: true, kind: true, startedAt: true, competitorIds: true },
   });
   if (scan?.kind !== "roster") return [];
+  // A scoped scan (one competitor's roster) says nothing about anyone else's
+  // reps, pinned or not.
+  const scopedTo = scan.competitorIds.length > 0 ? scan.competitorIds : null;
 
   const runs = await db.radarApifyRun.findMany({
     where: { scanId, purpose: { in: [...ROSTER_PURPOSES] } },
@@ -597,20 +607,34 @@ export async function selectRecheckCandidates(
       apifyStatus: true,
       error: true,
       input: true,
+      competitorId: true,
     },
   });
-  const allSucceeded =
-    runs.length > 0 &&
-    runs.every(
-      (r) => r.status === "processed" && r.apifyStatus === "SUCCEEDED",
-    );
-  if (!allSucceeded) {
+  // A failed run must never cause removals. Runs are per competitor, so
+  // only the competitors with a failed run lose their re-checks; a failed
+  // run that names no competitor (older all-in-one runs) stops them all.
+  const failed = runs.filter(
+    (r) => !(r.status === "processed" && r.apifyStatus === "SUCCEEDED"),
+  );
+  if (runs.length === 0 || failed.some((r) => !r.competitorId)) {
     console.warn(
       `[radar] roster scan ${scanId}: not every roster run succeeded, no re-checks this week`,
     );
     return [];
   }
-  const truncated = await truncatedRosterCompetitors(runs);
+  const failedCompetitorIds = [
+    ...new Set(failed.flatMap((r) => (r.competitorId ? [r.competitorId] : []))),
+  ];
+  if (failedCompetitorIds.length > 0) {
+    console.warn(
+      `[radar] roster scan ${scanId}: failed roster runs, no re-checks for ${failedCompetitorIds.length} competitors`,
+    );
+  }
+  const truncatedOnly = await truncatedRosterCompetitors(runs);
+  const truncated =
+    truncatedOnly === "all"
+      ? "all"
+      : [...new Set([...truncatedOnly, ...failedCompetitorIds])];
   if (truncated === "all") {
     console.warn(
       `[radar] roster scan ${scanId}: a roster run was truncated, no re-checks this week`,
@@ -634,7 +658,14 @@ export async function selectRecheckCandidates(
     where: {
       status: "active",
       competitor: { active: true },
-      ...(truncated.length > 0 ? { competitorId: { notIn: truncated } } : {}),
+      ...(scopedTo || truncated.length > 0
+        ? {
+            competitorId: {
+              ...(scopedTo ? { in: scopedTo } : {}),
+              ...(truncated.length > 0 ? { notIn: truncated } : {}),
+            },
+          }
+        : {}),
       OR: [
         { lastSeenInRosterAt: null },
         { lastSeenInRosterAt: { lt: scan.startedAt } },
@@ -967,10 +998,51 @@ function ceoDisplayValue(value: string | null): string | null {
   return value;
 }
 
+// A roster scan scoped to competitors (added in Settings or by the agent)
+// reports each one added in the last day with what its first roster found.
+async function loadNewCompetitors(
+  competitorIds: readonly string[],
+  until: Date,
+): Promise<NewCompetitorItem[]> {
+  if (competitorIds.length === 0) return [];
+  const added = await db.radarCompetitor.findMany({
+    where: {
+      id: { in: [...competitorIds] },
+      source: { in: ["manual", "agent"] },
+      createdAt: {
+        gte: new Date(
+          until.getTime() - RADAR_ROSTER.newCompetitorHours * 3_600_000,
+        ),
+      },
+    },
+    orderBy: { name: "asc" },
+    select: { id: true, name: true },
+  });
+  if (added.length === 0) return [];
+  const ids = added.map((c) => c.id);
+  const [reps, categories] = await Promise.all([
+    db.radarRep.findMany({
+      where: { competitorId: { in: ids }, status: "active" },
+      select: { competitorId: true, role: true, isCeo: true },
+    }),
+    categoriesByCompetitor(ids),
+  ]);
+  return added.map((c) => {
+    const own = reps.filter((r) => r.competitorId === c.id);
+    return {
+      name: c.name,
+      categories: (categories.get(c.id) ?? []).map((k) => k.label),
+      reps: own.length,
+      ceos: own.filter((r) => r.isCeo || r.role === "ceo_founder").length,
+    };
+  });
+}
+
 // Builds the roster scan's Slack notice parts: this scan's automatic events
 // plus manual changes since the previous roster scan whose digest was built
-// AND sent (error null, noticeSentAt set): a scan skipped for budget gets the
-// plain notice, so its week's manual changes roll into the next digest.
+// AND sent (error null or Apify's plan refusal, noticeSentAt set): a scan
+// skipped for budget gets the plain notice, so its week's manual changes roll
+// into the next digest.
 // Events are grouped under the competitor recorded on the event (a move shows
 // "departed" under the old competitor), falling back to the rep's current
 // one for events written before that column existed. Deterministic for a
@@ -981,7 +1053,13 @@ export async function buildRosterDigestParts(
 ): Promise<SlackMessage[]> {
   const scan = await db.radarScan.findUnique({
     where: { id: scanId },
-    select: { id: true, kind: true, startedAt: true, completedAt: true },
+    select: {
+      id: true,
+      kind: true,
+      startedAt: true,
+      completedAt: true,
+      competitorIds: true,
+    },
   });
   if (scan?.kind !== "roster") return [];
   const until = scan.completedAt ?? new Date();
@@ -990,7 +1068,8 @@ export async function buildRosterDigestParts(
     where: {
       kind: "roster",
       id: { not: scan.id },
-      error: null,
+      // Scans that got a digest: no error, or only Apify's plan refusal.
+      OR: [{ error: null }, { error: { startsWith: APIFY_PLAN_LIMIT } }],
       noticeSentAt: { not: null },
       completedAt: { lt: until },
     },
@@ -1059,34 +1138,37 @@ export async function buildRosterDigestParts(
     ];
   });
 
-  const [competitorCounts, runsFailed, rosterRuns] = await Promise.all([
-    db.radarCompetitor.findMany({
-      where: { active: true },
-      orderBy: { name: "asc" },
-      select: {
-        name: true,
-        _count: { select: { reps: { where: { status: "active" } } } },
-      },
-    }),
-    db.radarApifyRun.count({
-      where: {
-        scanId: scan.id,
-        purpose: { in: [...ROSTER_PURPOSES] },
-        NOT: { status: "processed", apifyStatus: "SUCCEEDED" },
-      },
-    }),
-    db.radarApifyRun.findMany({
-      where: { scanId: scan.id, purpose: { in: [...ROSTER_PURPOSES] } },
-      select: {
-        purpose: true,
-        status: true,
-        error: true,
-        itemCount: true,
-        maxItems: true,
-        totalAvailable: true,
-      },
-    }),
-  ]);
+  const [competitorCounts, runsFailed, rosterRuns, newCompetitors] =
+    await Promise.all([
+      db.radarCompetitor.findMany({
+        where: { active: true },
+        orderBy: { name: "asc" },
+        select: {
+          name: true,
+          _count: { select: { reps: { where: { status: "active" } } } },
+        },
+      }),
+      db.radarApifyRun.count({
+        where: {
+          scanId: scan.id,
+          purpose: { in: [...ROSTER_PURPOSES] },
+          NOT: { status: "processed", apifyStatus: "SUCCEEDED" },
+        },
+      }),
+      db.radarApifyRun.findMany({
+        where: { scanId: scan.id, purpose: { in: [...ROSTER_PURPOSES] } },
+        select: {
+          purpose: true,
+          status: true,
+          error: true,
+          itemCount: true,
+          maxItems: true,
+          totalAvailable: true,
+          apifyRunId: true,
+        },
+      }),
+      loadNewCompetitors(scan.competitorIds, until),
+    ]);
 
   return buildRosterMessages({
     changes,
@@ -1095,6 +1177,9 @@ export async function buildRosterDigestParts(
       active: c._count.reps,
     })),
     runsFailed,
+    runsTotal: rosterRuns.length,
+    planRefusedRuns: countPlanRefusedRuns(rosterRuns),
+    newCompetitors,
     truncation: summarizeRosterTruncation(rosterRuns),
     scanLabel: rosterSlot(scan.startedAt).label,
     dashboardUrl: radarDashboardUrl({ view: "reps" }),

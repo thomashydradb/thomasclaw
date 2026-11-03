@@ -15,6 +15,7 @@ import {
   TRACKED_ROLE_LABELS,
   actionLabel,
 } from "./config";
+import { isPlanLimitScanError } from "./plan-limit";
 import { buildRosterDigestParts } from "./roster";
 import { summarizeRosterTruncation } from "./roster-truncation";
 import { errorMessage, hasTime, newToken, type Deadline } from "./runs";
@@ -71,8 +72,10 @@ const HOUR_MS = 3_600_000;
 // It must count (ready AND judged "signal", 4.9): noise and unjudged rows
 // are never posted one by one. Baseline rows stay held unless the owner
 // released them ("Post held signals", heldReleasedAt).
+// Signals of a marked account (docs/radar-marks.md) are never posted.
 const CANDIDATE = {
   ...COUNTED_SIGNAL_WHERE,
+  company: { is: { markedAs: null } },
   OR: [{ isBaseline: false }, { heldReleasedAt: { not: null } }],
   publishableAt: { not: null },
   publishClaimToken: null,
@@ -524,6 +527,7 @@ export async function publishEscalations(
   const rows = await db.radarCompany.findMany({
     where: {
       excludedAs: null,
+      markedAs: null,
       alertClaimToken: null,
       tier: { in: ["hot", "super"] },
     },
@@ -718,6 +722,7 @@ async function loadCeoLeadItems(
   const rows = await db.radarCeoLead.findMany({
     where: {
       status: { in: [...POSTED_CEO_LEAD_STATUSES] },
+      company: { is: { markedAs: null } },
       announceClaimToken: null,
       triggeringSignalId: { not: null },
       ...liveLeadWhere(now),
@@ -1013,7 +1018,12 @@ type NoticeScan = {
 async function buildNoticeParts(scan: NoticeScan): Promise<SlackMessage[]> {
   // A roster refresh that never ran (budget) gets the plain notice; every
   // other roster scan gets the roster digest (WP2b).
-  if (scan.kind === "roster" && scan.error === null) {
+  // A plan-limit error (finalize.ts) marks refused runs, not a skipped
+  // scan: it still gets the digest.
+  if (
+    scan.kind === "roster" &&
+    (scan.error === null || isPlanLimitScanError(scan.error))
+  ) {
     return buildRosterDigestParts(scan.id);
   }
   const runs = await db.radarApifyRun.findMany({

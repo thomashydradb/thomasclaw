@@ -10,6 +10,8 @@ import {
   type SlackMessage,
 } from "~/server/clients/radar-slack";
 import {
+  buildAccountShareMessage,
+  buildBriefMessages,
   buildCeoLeadMessages,
   buildDigestMessages,
   buildEscalationMessages,
@@ -19,6 +21,9 @@ import {
   escapeMrkdwn,
   formatPtLabel,
   slackLink,
+  slackPreviewLines,
+  type AccountShare,
+  type BriefShareItem,
   type CeoLeadItem,
   type DigestCompany,
   type DigestMeta,
@@ -421,6 +426,8 @@ const ROSTER_BASE = {
     { name: "ExampleGraph", active: 41 },
   ],
   runsFailed: 0,
+  planRefusedRuns: 0,
+  newCompetitors: [],
   truncation: null,
   scanLabel: "Roster week 42",
   dashboardUrl: `${DASH}?view=reps`,
@@ -543,7 +550,7 @@ describe("buildRosterMessages", () => {
     expect(text).not.toMatch(/\+\d+: /);
     expect(text).toContain("→ now at Example Corp");
     expect(text).toContain(
-      ":warning: 1 of 4 roster runs failed - departures and role checks were not evaluated this week.",
+      ":warning: 1 of 4 roster runs failed - departures and role checks were not evaluated for the competitors they cover.",
     );
   });
 
@@ -620,6 +627,81 @@ describe("buildRosterMessages", () => {
     expect(allText(m)).not.toContain("Roster incomplete");
     expect(blockText(m.blocks[0] ?? { type: "divider" })).toBe(
       "Roster refresh · +1 · −0 · 0 out of scope",
+    );
+  });
+
+  it("adds a line per newly added competitor with its first roster counts", () => {
+    const [m, ...rest] = buildRosterMessages({
+      ...ROSTER_BASE,
+      changes: [change(2)],
+      newCompetitors: [
+        {
+          name: "Zeta Search",
+          categories: [],
+          reps: 1,
+          ceos: 0,
+        },
+        {
+          name: "Exampla",
+          categories: ["Graph Database", "Vector Database"],
+          reps: 14,
+          ceos: 3,
+        },
+      ],
+    });
+    expect(rest).toHaveLength(0);
+    if (!m) throw new Error("no message");
+    expectValid(m);
+    const text = allText(m);
+    expect(text).toContain(
+      "Added Exampla (Graph Database, Vector Database): 14 reps found, 3 CEOs/founders",
+    );
+    expect(text).toContain("Added Zeta Search: 1 rep found, 0 CEOs/founders");
+    expect(text.indexOf("Added Exampla")).toBeLessThan(
+      text.indexOf("Added Zeta Search"),
+    );
+    expect(text.indexOf("Added Zeta Search")).toBeLessThan(
+      text.indexOf("*ExampleVector*"),
+    );
+  });
+
+  it("escapes a new competitor's name and categories", () => {
+    const [m] = buildRosterMessages({
+      ...ROSTER_BASE,
+      changes: [],
+      newCompetitors: [
+        { name: "<!here> Co", categories: ["A & B"], reps: 2, ceos: 1 },
+      ],
+    });
+    if (!m) throw new Error("no message");
+    const text = allText(m);
+    expect(text).toContain(
+      "Added &lt;!here&gt; Co (A &amp; B): 2 reps found, 1 CEO/founder",
+    );
+    expect(text).not.toContain("<!here>");
+  });
+
+  it("says when Apify refused roster runs on the usage limit", () => {
+    const [m] = buildRosterMessages({
+      ...ROSTER_BASE,
+      changes: [],
+      runsFailed: 4,
+      planRefusedRuns: 4,
+    });
+    if (!m) throw new Error("no message");
+    expectValid(m);
+    const text = allText(m);
+    expect(text).toContain(":warning: 4 of 4 roster runs failed");
+    expect(text).toContain(
+      ":no_entry: Apify refused to start 4 runs: the account hit its monthly usage limit. Raise the limit or upgrade at <https://console.apify.com/billing|console.apify.com/billing>.",
+    );
+    const [plain] = buildRosterMessages({
+      ...ROSTER_BASE,
+      changes: [],
+      runsFailed: 1,
+    });
+    expect(allText(plain ?? { fallbackText: "", blocks: [] })).not.toContain(
+      "monthly usage limit",
     );
   });
 
@@ -715,6 +797,28 @@ describe("buildScanNoticeMessage", () => {
     expect(text).toContain(":no_entry: 1 Apify run was refused");
   });
 
+  it("a plan-limit scan error reads as the usage limit with the billing link", () => {
+    const m = buildScanNoticeMessage(
+      notice({
+        status: "failed",
+        runsFailed: 6,
+        planLimitRuns: 6,
+        error:
+          "apify_plan_limit: Apify refused to start 6 runs (monthly usage limit)",
+      }),
+    );
+    if (!m) throw new Error("no message");
+    expectValid(m);
+    const text = allText(m);
+    expect(text).toContain(
+      ":x: Radar scan failed (Oct 14 scan): Apify refused to start 6 runs (monthly usage limit). Next scan about Fri, Oct 16, 7 AM PT.",
+    );
+    expect(text).not.toContain("apify_plan_limit");
+    expect(text).toContain(
+      ":no_entry: 6 Apify runs were refused: the Apify account hit its monthly usage limit. Raise the limit or upgrade at <https://console.apify.com/billing|console.apify.com/billing>; this is not a scraper failure.",
+    );
+  });
+
   it("a roster notice carries the truncation warning", () => {
     const truncation = summarizeRosterTruncation([
       {
@@ -763,6 +867,135 @@ describe("buildScanNoticeMessage", () => {
     expect(allText(m ?? { fallbackText: "", blocks: [] })).not.toContain(
       "<!channel>",
     );
+  });
+});
+
+describe("buildAccountShareMessage", () => {
+  const share: AccountShare = {
+    name: "Acme <Example>",
+    tier: "super",
+    bandLabel: "Act now",
+    dashboardUrl: `${DASH}?company=cmp_1`,
+    asOfLabel: "Oct 20, 7:00 AM PT",
+    sharedBy: "me@example.com",
+    reasons: [
+      "2 competitors: Pinecone, Weaviate",
+      "ICP buyer: Priya Example, VP Eng",
+    ],
+    tierReason: "2 competitors",
+    people: [
+      {
+        name: "Priya Example",
+        title: "VP Engineering",
+        linkedinUrl: "https://www.linkedin.com/in/priya-example",
+        isIcpBuyer: true,
+      },
+      { name: null, title: null, linkedinUrl: null, isIcpBuyer: false },
+    ],
+    lead: {
+      competitorName: "Pinecone",
+      ceoName: "Edo Example",
+      ceoActionLabel: "Liked",
+      ceoActionUrl: "https://www.linkedin.com/feed/update/1",
+      authorName: "Priya Example",
+      statusLine: "No Pinecone rep engagement in 90 days. Lead expires Nov 9.",
+    },
+    signals: [
+      {
+        id: "sig_1",
+        actionLabel: "Commented",
+        actionUrl: "https://www.linkedin.com/feed/update/2",
+        repName: "Jordan Example",
+        repRoleLabel: "AE",
+        competitorName: "Weaviate",
+        personName: "Priya Example",
+        personTitle: "VP Engineering",
+        personIsIcpBuyer: true,
+        authorIsCompany: false,
+        text: "Great write-up @channel",
+        quality: { strength: 3, reason: "VP Engineering on vector recall" },
+      },
+    ],
+  };
+
+  it("builds a valid message with why, people, the lead and the latest signals, escaped", () => {
+    const m = buildAccountShareMessage(share);
+    expect(validateSlackMessage(m)).toBeNull();
+    const text = allText(m);
+    expect(m.blocks[0]).toMatchObject({
+      type: "header",
+      text: { text: ":red_circle: Acme <Example> · Super · Act now" },
+    });
+    expect(text).toContain("*Why*");
+    expect(text).toContain("2 competitors: Pinecone, Weaviate");
+    expect(text).toContain(
+      "<https://www.linkedin.com/in/priya-example|Priya E., VP Engineering> ★",
+    );
+    expect(text).toContain("*CEO lead · Pinecone*");
+    expect(text).toContain("Lead expires Nov 9");
+    expect(text).toContain("Strength ●●● Strong");
+    expect(text).not.toMatch(/@channel\b/);
+    expect(m.fallbackText).toBe(
+      "Radar: Acme Example · Super · Act now · shared by me@example.com",
+    );
+  });
+
+  it("renders preview lines without mrkdwn", () => {
+    const lines = slackPreviewLines(buildAccountShareMessage(share));
+    expect(lines[0]).toBe(":RED_CIRCLE: ACME <EXAMPLE> · SUPER · ACT NOW");
+    expect(lines).toContain("• Priya E., VP Engineering ★");
+    expect(lines.some((l) => l.includes("<https://"))).toBe(false);
+  });
+});
+
+describe("buildBriefMessages", () => {
+  const item = (n: number, tier: Tier): BriefShareItem => ({
+    companyId: `cmp_${n}`,
+    name: `Account ${n}`,
+    tier,
+    bandLabel: "Act now",
+    reasons: ["2 competitors", "ICP fit 80", "3 new this scan"],
+    dashboardUrl: `${DASH}?company=cmp_${n}`,
+  });
+  const meta = {
+    windowLabel: "last 7 days",
+    asOfLabel: "Oct 20, 7:00 AM PT",
+    sentence:
+      "Pinecone and Weaviate are both working Account 1. 2 worth a look.",
+    counts: { act: 1, look: 2, watch: 5 },
+    dashboardUrl: DASH,
+    sharedBy: "me@example.com",
+  };
+
+  it("groups act and look rows under their band with two reasons each", () => {
+    const msgs = buildBriefMessages(
+      [item(1, "super")],
+      [item(2, "hot"), item(3, "warm")],
+      meta,
+    );
+    expect(msgs).toHaveLength(1);
+    const m = msgs[0];
+    expect(m && validateSlackMessage(m)).toBeNull();
+    const text = m ? allText(m) : "";
+    expect(text).toContain("Radar brief · last 7 days");
+    expect(text).toContain("*Act now* (1)");
+    expect(text).toContain("*Worth a look* (2)");
+    expect(text).toContain(
+      ":red_circle: *<https://app.example.com/dashboard/radar?company=cmp_1|Account 1>* · Super · 2 competitors · ICP fit 80",
+    );
+    expect(text).not.toContain("3 new this scan");
+    expect(m?.fallbackText).toBe(
+      "Radar brief, last 7 days: 1 act now, 2 worth a look",
+    );
+  });
+
+  it("still sends the sentence when nothing is in a band", () => {
+    const msgs = buildBriefMessages([], [], {
+      ...meta,
+      counts: { act: 0, look: 0, watch: 0 },
+    });
+    expect(msgs).toHaveLength(1);
+    expect(allText(msgs[0]!)).toContain("both working Account 1");
   });
 });
 

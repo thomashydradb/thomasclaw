@@ -4,7 +4,7 @@ Design v2, 2026-10-13, branch `feat/competitor-radar`. v1 was revised after the 
 
 Radar is a separate tab at `/dashboard/radar` for HydraDB's sales team. It does four things:
 
-1. Finds the sales-facing people (reps) at ten competitors, and keeps that list current: it adds new reps, removes people who left or changed role, and accepts manual overrides.
+1. Finds the sales-facing people (reps) at every tracked competitor (ten seeded from `config.ts`, more added from Settings; `docs/radar-competitors-plan.md`), and keeps that list current: it adds new reps, removes people who left or changed role, and accepts manual overrides.
 2. Watches what those reps like and comment on on LinkedIn, once a day in the morning (7am PDT / 6am PST) on the configured scan days (default Monday, Wednesday, Friday).
 3. Turns each engagement on a post by a **technical** author into a signal against that author's company (the prospect). Posts by non-technical authors (marketing, sales, recruiting, investors, creators and similar) are stored as excluded and never counted.
 4. Tiers those companies and posts every new signal and every escalation to Slack `#competitor-radar`. The message is sent from a team member's Composio-connected Slack account.
@@ -31,13 +31,13 @@ It shares nothing with the TrustClaw tables. It is meant to become the base for 
 | D11 | **Eleven `radar_*` tables (twelve since D16 added `radar_post_verdict`), no relations to existing tables, string enums.** One hand-written partial unique index allows only one active scan per kind. The migration is generated **offline** with `prisma migrate diff` from `git show HEAD:prisma/schema.prisma`, using a dummy `DATABASE_URL`. It is additive only, and a pushed migration folder is immutable. | Separate Neon tables, as requested. Nothing touches the live database. |
 | D12 | **Access.** `radarProcedure` and the page require a **verified** email that is in `RADAR_ALLOWED_EMAILS`, or whose domain is in `RADAR_ALLOWED_EMAIL_DOMAINS` (default `hydradb.com`). In production they also require the app-wide auth lock (`AUTH_DOMAIN_LOCK`). App-wide, when `ALLOWED_EMAIL_DOMAINS` is set, **sign-in** (session creation) is blocked for users outside the allowed domains and `ALLOWED_EMAILS`. Google gets the `hd` hint from `GOOGLE_HOSTED_DOMAIN`. The reviewed stricter controls are kept: `AUTH_DOMAIN_LOCK` (no password sign-up, unverified users denied, no SSO linking onto unverified password accounts, server-side `hd` check), `AUTH_SSO_ONLY`, and optional "Sign in with Vercel". | Only HydraDB staff see Radar. A password sign-up with a fake `@hydradb.com` address is never verified, and the lock stops it from becoming verified later. |
 | D13 | **Costs are capped at four levels.** Each run has `maxItems` and `maxTotalChargeUsd`. Each scan has a budget that scales items down. Each month has a budget. Roles can be switched off and reps removed. | Pay-per-item actors. A misconfiguration must not become a large bill. |
-| D14 | **No new npm dependencies; one LLM call site.** The Apify client is written with `fetch`. Slack uses the existing `@composio/core` 0.6.3 through `~/server/clients/composio`. HydraDB sync is not built. The only LLM use is the signal-quality judge (D16), on the app's existing owner-funded house model path (`ai` + `@ai-sdk/openai`, already dependencies). | Constraints from the request; D16 came later from the owner. |
+| D14 | **No new npm dependencies; one LLM call site.** The Apify client is written with `fetch`. Slack uses the existing `@composio/core` 0.6.3 through `~/server/clients/composio`. HydraDB sync came later (section 10, built 2026-10-21). The only LLM use is the signal-quality judge (D16), on the app's existing owner-funded house model path (`ai` + `@ai-sdk/openai`, already dependencies). | Constraints from the request; D16 came later from the owner. |
 | D16 | **Signal quality: only real buying signals count (owner, 2026-10-15: "comb through what is noise vs signal, post the signal").** Between "author resolved, ready" and tiering/publishing, every ready signal is judged `signal`, `noise` or `unjudged` (section 4.9): deterministic rules first, an LLM judge (`house/kimi-k3`) for what they leave open. Noise is stored as `excluded` / `noise_*` with a human-readable reason. Only `ready` + `qualityVerdict = signal` rows count toward tiers, CEO leads (trigger and corroboration), escalations and Slack. | Live data: 119 ready signals from 54 reps were mostly social noise (job-change congratulations, personal posts, ex-colleagues, vendor marketing), which made AWS and NetBird "Super". |
 
 **Three CLAUDE.md conventions are overridden for this module:**
 - `~/clients/auth/server` does not exist. Use `auth.api.getSession({ headers })` from `~/server/auth`.
 - `prisma migrate dev` is forbidden. Use the offline `migrate diff` recipe in section 2.3.
-- The storage split says knowledge content does not go into Neon. Radar deliberately keeps operational signal rows in Neon, including post and comment text clamped to 2000 characters, at the user's explicit request ("in neon we will need a different table"). HydraDB ingestion of that text comes later (section 10). Do not "fix" this by moving the text out.
+- The storage split says knowledge content does not go into Neon. Radar deliberately keeps operational signal rows in Neon, including post and comment text clamped to 2000 characters, at the user's explicit request ("in neon we will need a different table"). HydraDB holds a mirror of that text (section 10), Neon stays the system of record. Do not "fix" this by moving the text out.
 
 **Platform.**
 - **Vercel.** The deployment runs on **Vercel Hobby**. The design fits Hobby: 300 s functions (the existing cron routes already use `maxDuration = 300`), once-a-day crons that fire anywhere within their hour, and QStash optional. Vercel's Hobby terms cover personal, non-commercial use; moving the project to Pro changes nothing in this design.
@@ -49,7 +49,7 @@ It shares nothing with the TrustClaw tables. It is meant to become the base for 
 
 ### 1.1 Glossary
 
-- **Competitor**: one of the 10 tracked companies (`RADAR_COMPETITORS` in `config.ts`).
+- **Competitor**: a row of `radar_competitor`. `RADAR_COMPETITORS` in `config.ts` is only the seed (insert-if-missing at the start of a scan); competitors are added, edited and paused in Settings → Competitors, and adding one starts a roster scan scoped to it (`docs/radar-competitors-plan.md`).
 - **Rep**: a sales-facing person at a competitor. Tracked roles are AE (including Enterprise, Strategic and Senior AE), SDR/BDR, Sales leader (Sales Director, Head of Sales, VP Sales, CRO), Account Manager, Partnerships, Solutions/Sales Engineer and CEO/Founder. A rep's status is `active`, `departed`, `out_of_scope` or `excluded`.
 - **Signal**: one rep action on one LinkedIn post. It is either a reaction (`reaction`, to the post or to a comment on it) or a comment (`comment`). It is identified by `(repId, kind, externalId)`.
 - **Prospect**: the post author, meaning the person and their current company. Prospect companies are called **accounts**. A company-page post is stored but never makes its company a prospect (section 4.2, `company_page_post`).
@@ -172,7 +172,7 @@ Without QStash, the worst case is that a lost webhook is picked up by the next c
 
 ```
 Vercel Cron GET /api/radar/roster  "0 13 * * 1" (Mon 6am PDT / 5am PST)  [QStash: CRON_TZ=… 0 6 * * 1]
-   startRosterScan: slotKey "roster:2026-W42" → 3 runs of harvestapi~linkedin-company-employees,
+   startRosterScan: slotKey "roster:2026-W42" → 4 runs PER ACTIVE COMPETITOR of harvestapi~linkedin-company-employees (batchNo = competitor index, skipped as budget_exceeded when the worst case is over RadarSettings.rosterBudgetUsd),
      all 10 competitor company URLs, companyBatchMode "all_at_once", profileScraperMode "Short ($4 per 1k)":
        roster_sales (functionIds ["25","4"]) | roster_leaders (seniorityLevelIds ["310","320"])
        | roster_solutions (jobTitles: Solutions/Sales Engineer, Solutions Architect, …)
@@ -2954,13 +2954,16 @@ Run `pnpm test` and `pnpm check`. UI components need no unit tests in v1. Verify
 
 ---
 
-## 10. Later: HydraDB layer and CRM (not built in v1)
+## 10. HydraDB layer (built 2026-10-21) and CRM (later)
 
-- **What lives where.** Neon holds the operational state: rows, claims and tiers. When HydraDB is added, a sync job would ingest:
-  - signals as `app_knowledge`, with the source id `radar_signal_<id>`, the post text and comment text, and metadata for competitor, rep, company, tier and kind;
-  - companies (`radar_company_<id>`), persons (`radar_person_<id>`), reps (`radar_rep_<id>`) and rep events (`radar_rep_event_<id>`).
+- **What lives where.** Neon holds the operational state: rows, claims and tiers. HydraDB holds a searchable mirror of all of it in one shared collection, `hydraRadarCollection()` (`<HYDRADB_COLLECTION>_radar`), never per user, because Radar is the team's dataset. `src/server/radar/hydra-sync.ts` ingests, as `app_knowledge` with stable ids `radar_<entity>_<rowId>` and `upsert`:
+  - competitors, reps (`radar_rep_<id>`), rep events, persons (`radar_person_<id>`), companies (`radar_company_<id>`);
+  - signals (`radar_signal_<id>`) with the post text, the comment text, the author and the judge's verdict and reason;
+  - CEO leads, actions (`radar_action_<id>`, including draft subject and body, note text, touch text) and scans.
 
-  The result is searchable, and the graph links rep → competitor and person → company. Upserts by stable id make re-syncs replace rather than duplicate. The sync can use `updatedAt` as its watermark.
+  `src/server/radar/hydra-documents.ts` renders each row as prose that names the rep, competitor, author and account, so HydraDB's graph links them, plus a few `additional_metadata` tags (`entity`, `competitor`, `company`, `tier`, `status`, `kind`, …) for exact filters.
+- **When.** Tick step `hydra-sync` runs after publish on every tick (cron, webhook, Sync now, self-dispatch) under a lease on `radar_settings` (`hydraSyncLockedAt/By`, 10 min), by a `(updatedAt, id)` watermark per entity (`createdAt` for the immutable rep events) stored in `hydraSyncCursors`. It is time-budgeted and requests a fresh tick when rows remain; the first run after deploy backfills everything from empty cursors. Rows HydraDB rejects are logged and skipped; rows it does not confirm stop the pass and are retried. `scheduleRadarHydraSync()` runs a 20 s pass in `after()` from `createAction`, from a confirmed send and from an ICP-fit edit so what a user just did is searchable at once. `hydraSyncedAt` / `hydraSyncError` show in Settings → Memory (HydraDB).
+- **Who reads it.** The agent's `radar_search` tool (Radar users, HydraDB configured) runs a hybrid query on the collection with an optional `entity` filter; the draft request tells the agent to use it for an account's history. The actor's own instance also gets an `app_activity` line per Radar action (`recordActivityForUser`), so "what did I do in Radar" is answerable from personal memory too.
 - **CRM.** `RadarCompany.icpFit`, `icpFitSource` and `domain` are the integration points. A CRM sync sets `icpFitSource="crm"`. Tiering does not change.
 - **Slack threads.** `publishSlackTs` makes it possible to thread later updates about the same company under the original message.
 - **thomasclaw.** The agent can later read Radar through new tRPC procedures or HydraDB search. Nothing in v1 assumes an agent consumer.

@@ -7,6 +7,12 @@ import { db } from "~/server/clients/db";
 import { computeNextRunSafe } from "~/server/api/routers/trustclaw/agent/tools/cron-utils";
 import { isQstashEnabled, scheduleNextFire } from "~/server/clients/qstash";
 import { syncDueUrlSources } from "~/server/api/routers/trustclaw/knowledge-service";
+import { syncDueAssistantSources } from "~/server/assistant/sources/sync-due";
+import {
+  dispatchCronQueue,
+  sweepLookaheadMs,
+  type QueuedCronJob,
+} from "~/server/cron/dispatch";
 
 // Constant-time compare so the bearer check can't leak CRON_SECRET via timing.
 function safeEqual(a: string, b: string): boolean {
@@ -28,6 +34,8 @@ const claimedJobRow = z.object({
   instanceId: z.string(),
   expression: z.string(),
   timezone: z.string(),
+  // The nextRunAt the claim took (null for a stale-lock reclaim).
+  scheduledFor: z.date().nullable().optional(),
 });
 
 const staleJobRow = z.object({
@@ -53,6 +61,7 @@ function parseNowOverride(request: Request): Date {
 // sync can take ~70s (25s fetch + 45s HydraDB write), so stop starting new
 // ones well before the function's end, counted from its start.
 const KNOWLEDGE_SYNC_START_BY_MS = 215_000;
+const ASSISTANT_SYNC_HARD_DEADLINE_MS = 285_000;
 
 export async function GET(request: Request) {
   const startedAt = Date.now();
@@ -78,22 +87,32 @@ export async function GET(request: Request) {
   const now = parseNowOverride(request);
   const invocationId = crypto.randomUUID();
   const lockTimeout = new Date(now.getTime() - LOCK_TIMEOUT_MS);
+  // Jobs due before the next sweep, when this daily sweep is the only
+  // scheduler (see sweepLookaheadMs); otherwise jobs due now.
+  const dueBy = new Date(now.getTime() + sweepLookaheadMs());
 
   const claimedJobs = z.array(claimedJobRow).parse(
     await db.$queryRaw`
+      WITH due AS (
+        SELECT cj.id, cj."nextRunAt" AS "scheduledFor"
+        FROM composio_claw_cron_job cj
+        JOIN composio_claw_instance ci ON cj."instanceId" = ci.id
+        WHERE cj.enabled = true
+          AND (
+            (cj."nextRunAt" <= ${dueBy} AND cj."lockedAt" IS NULL)
+            OR (cj."lockedAt" IS NOT NULL AND cj."lockedAt" < ${lockTimeout})
+          )
+        FOR UPDATE OF cj SKIP LOCKED
+      )
       UPDATE composio_claw_cron_job cj
       SET
         "lockedAt" = ${now},
         "lockedBy" = ${invocationId},
         "nextRunAt" = NULL
-      FROM composio_claw_instance ci
-      WHERE cj."instanceId" = ci.id
-        AND cj.enabled = true
-        AND (
-          (cj."nextRunAt" <= ${now} AND cj."lockedAt" IS NULL)
-          OR (cj."lockedAt" IS NOT NULL AND cj."lockedAt" < ${lockTimeout})
-        )
-      RETURNING cj.id, cj."instanceId", cj.expression, cj.timezone
+      FROM due
+      WHERE cj.id = due.id
+      RETURNING cj.id, cj."instanceId", cj.expression, cj.timezone,
+        due."scheduledFor"
     `,
   );
 
@@ -112,7 +131,9 @@ export async function GET(request: Request) {
     const values = staleJobs
       .map((job) => {
         const nextRunAt = computeNextRunSafe(job.expression, job.timezone);
-        return nextRunAt ? Prisma.sql`(${job.id}, ${nextRunAt}::timestamptz)` : null;
+        return nextRunAt
+          ? Prisma.sql`(${job.id}, ${nextRunAt}::timestamptz)`
+          : null;
       })
       .filter((v): v is Prisma.Sql => v !== null);
 
@@ -128,10 +149,18 @@ export async function GET(request: Request) {
 
   // Orphaned run rows: the function died mid-run (deploy, crash, timeout)
   // before finalize could flip the status, so the row spins as "running"
-  // forever in run history. Runs self-abort at 240s, so anything still
-  // "running" past the lock timeout is dead - mark it failed.
+  // forever in run history. Each segment of a run ends inside the 300s
+  // ceiling and re-stamps the job's lock on handoff, so a run still "running"
+  // past the lock timeout whose job lock has gone stale too is dead - mark it
+  // failed. A long segmented run keeps its lock fresh and is left alone.
   await db.cronRun.updateMany({
-    where: { status: "running", startedAt: { lt: lockTimeout } },
+    where: {
+      status: "running",
+      startedAt: { lt: lockTimeout },
+      job: {
+        OR: [{ lockedAt: null }, { lockedAt: { lt: lockTimeout } }],
+      },
+    },
     data: {
       status: "failed",
       finishedAt: now,
@@ -139,31 +168,37 @@ export async function GET(request: Request) {
     },
   });
 
-  const executeUrl = `${env.NEXT_PUBLIC_APP_URL}/api/cron/trustclaw/execute`;
-
   // One execute invocation per job (isolation: a poisoned job can't take
-  // down batchmates), staggered so a same-minute herd doesn't slam the
-  // providers in one burst. The dispatch itself is fast - execute ACKs 202
-  // and runs the agent in the background.
-  const results = await Promise.allSettled(
-    claimedJobs.map(
-      (job, i) =>
-        new Promise<Response>((resolve, reject) => {
+  // down batchmates), but one account's jobs run one after another: they
+  // share a conversation and a model key, and a same-minute burst of them hit
+  // the provider's rate limit together and all failed. Each run starts the
+  // account's next job when it ends (dispatchCronQueue). Accounts are
+  // staggered so a herd doesn't slam the providers in one burst.
+  const queues = new Map<string, QueuedCronJob[]>();
+  for (const job of [...claimedJobs].sort(
+    (a, b) =>
+      (a.scheduledFor?.getTime() ?? 0) - (b.scheduledFor?.getTime() ?? 0),
+  )) {
+    const queue = queues.get(job.instanceId) ?? [];
+    queue.push({
+      jobId: job.id,
+      ...(job.scheduledFor
+        ? { scheduledFor: job.scheduledFor.toISOString() }
+        : {}),
+    });
+    queues.set(job.instanceId, queue);
+  }
+  const queueList = [...queues.values()];
+  const started = await Promise.all(
+    queueList.map(
+      (queue, i) =>
+        new Promise<boolean>((resolve) => {
           setTimeout(
             () => {
-              fetch(executeUrl, {
-                method: "POST",
-                headers: {
-                  "Content-Type": "application/json",
-                  // Forward CRON_SECRET so /execute can authenticate the call.
-                  Authorization: `Bearer ${env.CRON_SECRET}`,
-                },
-                body: JSON.stringify({
-                  jobId: job.id,
-                  invocationId,
-                  nowOverride: now.toISOString(),
-                }),
-              }).then(resolve, reject);
+              dispatchCronQueue(queue, invocationId, now.toISOString()).then(
+                resolve,
+                () => resolve(false),
+              );
             },
             Math.min(i * 400, 15_000),
           );
@@ -171,30 +206,14 @@ export async function GET(request: Request) {
     ),
   );
 
-  const dispatched = results.map((result, i) => ({
-    jobId: claimedJobs[i]!.id,
-    status:
-      result.status === "fulfilled" && result.value.ok
-        ? "dispatched"
-        : "dispatch_failed",
-  }));
-
-  // Compensating fenced release: a failed dispatch leaves the job claimed
-  // with nextRunAt=NULL, invisible to the sweeper until the 10-min stale
-  // reclaim. Release our lock and re-arm the schedule now instead. Fenced on
-  // invocationId so a reclaimed lock can't be stomped.
-  for (const [i, entry] of dispatched.entries()) {
-    if (entry.status !== "dispatch_failed") continue;
-    const job = claimedJobs[i]!;
-    await db.cronJob.updateMany({
-      where: { id: job.id, lockedBy: invocationId },
-      data: {
-        lockedAt: null,
-        lockedBy: null,
-        nextRunAt: computeNextRunSafe(job.expression, job.timezone),
-      },
-    });
-  }
+  // dispatchCronQueue releases and re-arms any job it couldn't start (it is
+  // addressed to this project's own deployment, see selfUrl).
+  const dispatched = queueList.flatMap((queue, i) =>
+    queue.map((entry) => ({
+      jobId: entry.jobId,
+      status: started[i] ? "dispatched" : "dispatch_failed",
+    })),
+  );
 
   // QStash chain-heal: jobs that are scheduled for the future but have no
   // pending one-shot (a delivery was lost, or QStash was enabled after the
@@ -222,6 +241,18 @@ export async function GET(request: Request) {
   // slow or dead pages can never delay job dispatch; syncDueUrlSources records
   // per-source failures itself and never throws.
   after(() => syncDueUrlSources(now, startedAt + KNOWLEDGE_SYNC_START_BY_MS));
+
+  // Daily reconciliation of Assistant sources (opt-in connected-app
+  // monitoring). Each source is time-boxed and resumes from its checkpoint;
+  // the sweep stops starting new ones at the same point as the link re-sync
+  // and nothing may run past the function's own ceiling.
+  after(() =>
+    syncDueAssistantSources(
+      now,
+      startedAt + KNOWLEDGE_SYNC_START_BY_MS,
+      startedAt + ASSISTANT_SYNC_HARD_DEADLINE_MS,
+    ),
+  );
 
   return NextResponse.json({
     dispatched: claimedJobs.length,

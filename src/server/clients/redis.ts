@@ -143,14 +143,21 @@ export async function requestRunAbort(
   );
 }
 
+// A segmented run (run-segments.ts) watches its own claim AND the previous
+// segment's: a stop that read the old claim just before the handoff must
+// still land on the segment that took over.
 export async function isRunAbortRequested(
   conversationId: string,
-  claimedAt: Date,
+  claimedAt: Date | readonly Date[],
 ): Promise<boolean> {
   const r = getRedis();
   if (!r) return false;
+  const claims = (claimedAt instanceof Date ? [claimedAt] : claimedAt).map(
+    (c) => c.toISOString(),
+  );
   try {
-    return (await r.get(abortKey(conversationId))) === claimedAt.toISOString();
+    const flagged = await r.get(abortKey(conversationId));
+    return flagged !== null && claims.includes(flagged);
   } catch {
     return false;
   }
@@ -242,6 +249,116 @@ export async function getTelegramActive(
   }
   const val = await r.get(`telegram-active:${instanceId}`);
   return val ? Number(val) : null;
+}
+
+// ─── Telegram Run Continuations ─────────────────────────────────────────────
+
+const TELEGRAM_CONTINUE_TTL = 600; // 10 minutes
+
+function telegramContinueKey(updateId: number, segment: number): string {
+  return `telegram-continue:${updateId}:${segment}`;
+}
+
+/**
+ * Claim one segment of a long Telegram run (see run-segments.ts). True for
+ * the first caller only, so a handoff that is retried - or timed out after it
+ * landed - can't start the same segment twice.
+ */
+export async function claimTelegramContinuation(
+  updateId: number,
+  segment: number,
+): Promise<boolean> {
+  const r = getRedis();
+  if (!r) {
+    warnTelegramNoRedis();
+    return true;
+  }
+  const result = await r.set(
+    telegramContinueKey(updateId, segment),
+    "1",
+    "EX",
+    TELEGRAM_CONTINUE_TTL,
+    "NX",
+  );
+  return result === "OK";
+}
+
+// Whether a segment was already claimed - how a handoff whose request failed
+// tells "never landed" from "landed but the answer was lost".
+export async function isTelegramContinuationClaimed(
+  updateId: number,
+  segment: number,
+): Promise<boolean> {
+  const r = getRedis();
+  if (!r) return false;
+  try {
+    return (await r.exists(telegramContinueKey(updateId, segment))) === 1;
+  } catch {
+    return false;
+  }
+}
+
+// ─── WhatsApp Runs ──────────────────────────────────────────────────────────
+// Same shape as Telegram's: the newest message per instance is the active
+// run (an older one aborts at its next step), and each segment of a long run
+// starts once. Inbound dedupe lives in Postgres (InboundEvent), not here.
+
+const WHATSAPP_ACTIVE_TTL = 600;
+const WHATSAPP_CONTINUE_TTL = 600;
+
+export async function setWhatsAppActive(
+  instanceId: string,
+  messageId: string,
+): Promise<void> {
+  const r = getRedis();
+  if (!r) return;
+  await r.set(
+    `whatsapp-active:${instanceId}`,
+    messageId,
+    "EX",
+    WHATSAPP_ACTIVE_TTL,
+  );
+}
+
+export async function getWhatsAppActive(
+  instanceId: string,
+): Promise<string | null> {
+  const r = getRedis();
+  if (!r) return null;
+  return r.get(`whatsapp-active:${instanceId}`);
+}
+
+function whatsAppContinueKey(messageId: string, segment: number): string {
+  return `whatsapp-continue:${messageId}:${segment}`;
+}
+
+export async function claimWhatsAppContinuation(
+  messageId: string,
+  segment: number,
+): Promise<boolean> {
+  const r = getRedis();
+  if (!r) return true;
+  const result = await r.set(
+    whatsAppContinueKey(messageId, segment),
+    "1",
+    "EX",
+    WHATSAPP_CONTINUE_TTL,
+    "NX",
+  );
+  return result === "OK";
+}
+
+export async function isWhatsAppContinuationClaimed(
+  messageId: string,
+  segment: number,
+): Promise<boolean> {
+  const r = getRedis();
+  if (!r) return false;
+  try {
+    return (await r.exists(whatsAppContinueKey(messageId, segment))) === 1;
+  } catch {
+    return false;
+  }
 }
 
 // ─── Sliding-Window Rate Limiter ────────────────────────────────────────────

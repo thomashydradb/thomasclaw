@@ -30,6 +30,9 @@ export const FAKE_MODELS = [
   "radarCeoLead",
   "radarPostVerdict",
   "radarJudgeCall",
+  "radarAction",
+  "radarCategory",
+  "radarCompetitorCategory",
 ] as const;
 export type FakeModel = (typeof FAKE_MODELS)[number];
 
@@ -58,6 +61,9 @@ const UNIQUES: Record<FakeModel, string[][]> = {
   radarCeoLead: [["id"], ["competitorId", "companyId"]],
   radarPostVerdict: [["id"], ["postKey", "authorPersonId"]],
   radarJudgeCall: [["id"]],
+  radarAction: [["id"]],
+  radarCategory: [["id"], ["slug"]],
+  radarCompetitorCategory: [["competitorId", "categoryId"]],
 };
 
 const ALL_ROLES = [
@@ -87,6 +93,7 @@ function defaults(model: FakeModel, now: Date): FakeRow {
         activityMaxItemsPerProfile: 10,
         activityBatchSize: 50,
         scanBudgetUsd: 8,
+        rosterBudgetUsd: 60,
         monthlyBudgetUsd: 400,
         enrichMaxPersonsPerScan: 300,
         publishMaxAgeHours: 72,
@@ -103,10 +110,27 @@ function defaults(model: FakeModel, now: Date): FakeRow {
         qualityRecheckCompletedAt: null,
         heldSignalsReleasedAt: null,
         qualityJudgePausedUntil: null,
+        hydraSyncCursors: {},
+        hydraSyncLockedAt: null,
+        hydraSyncLockedBy: null,
+        hydraSyncedAt: null,
+        hydraSyncError: null,
+        hydraSyncErrorAt: null,
         updatedByEmail: null,
       };
     case "radarCompetitor":
-      return { ...base, linkedinCompanyId: null, aliases: [], active: true };
+      return {
+        ...base,
+        linkedinCompanyId: null,
+        aliases: [],
+        active: true,
+        source: "seed",
+        addedByEmail: null,
+        notes: null,
+        pausedAt: null,
+        pausedByEmail: null,
+        rosterRefreshedAt: null,
+      };
     case "radarRep":
       return {
         ...base,
@@ -175,6 +199,12 @@ function defaults(model: FakeModel, now: Date): FakeRow {
         linkedinUrl: null,
         domain: null,
         excludedAs: null,
+        markedAs: null,
+        markedAt: null,
+        markedByEmail: null,
+        markNote: null,
+        markSource: null,
+        crmRef: null,
         competitorId: null,
         icpFit: null,
         icpFitSource: null,
@@ -197,6 +227,11 @@ function defaults(model: FakeModel, now: Date): FakeRow {
         alertClaimToken: null,
         alertClaimedAt: null,
         alertSendingAt: null,
+        triageStatus: null,
+        snoozedUntil: null,
+        triageUpdatedAt: null,
+        triageByEmail: null,
+        ownerEmail: null,
       };
     case "radarSignal":
       return {
@@ -236,6 +271,7 @@ function defaults(model: FakeModel, now: Date): FakeRow {
     case "radarScan":
       return {
         ...base,
+        competitorIds: [],
         status: "starting",
         statusChangedAt: now,
         requestedBy: null,
@@ -343,6 +379,33 @@ function defaults(model: FakeModel, now: Date): FakeRow {
       };
     case "radarJudgeCall":
       return { ...base, costUsd: 0, finishedAt: null };
+    case "radarAction":
+      return {
+        ...base,
+        companyId: null,
+        personId: null,
+        leadId: null,
+        previewHash: null,
+        conversationId: null,
+        draftedByRunId: null,
+        supersedesId: null,
+        approvedAt: null,
+        claimToken: null,
+        claimedAt: null,
+        sendingAt: null,
+        sentAt: null,
+        externalId: null,
+        error: null,
+      };
+    case "radarCategory":
+      return {
+        ...base,
+        description: null,
+        color: null,
+        createdByEmail: null,
+      };
+    case "radarCompetitorCategory":
+      return { createdAt: now };
   }
 }
 
@@ -379,6 +442,7 @@ function cmp(a: FakeValue, b: FakeValue): number | null {
 }
 
 const FILTER_OPS = new Set([
+  "isEmpty",
   "equals",
   "in",
   "notIn",
@@ -454,9 +518,34 @@ function matchValue(value: FakeValue, cond: FakeValue): boolean {
       case "has":
         if (!Array.isArray(v) || !v.some((x) => eq(x, arg))) return false;
         break;
+      case "isEmpty":
+        if (!Array.isArray(v) || (v.length === 0) !== (arg === true))
+          return false;
+        break;
     }
   }
   return true;
+}
+
+// To-one relation filters ({ company: { is: {...} } }): the related row is
+// looked up by foreign key in the live fake tables.
+const TO_ONE_RELATIONS: Record<string, { model: FakeModel; fk: string }> = {
+  company: { model: "radarCompany", fk: "companyId" },
+};
+let relationTables: Record<FakeModel, FakeRow[]> | null = null;
+
+function matchesRelation(row: FakeRow, key: string, cond: FakeObject): boolean {
+  const rel = TO_ONE_RELATIONS[key];
+  if (!rel || !relationTables || !("is" in cond)) {
+    throw new Error(`fake-db: unsupported nested filter on "${key}"`);
+  }
+  const fk = row[rel.fk];
+  const target =
+    typeof fk === "string"
+      ? (relationTables[rel.model].find((r) => r.id === fk) ?? null)
+      : null;
+  if (cond.is === null) return target === null;
+  return target !== null && matchesWhere(target, cond.is);
 }
 
 export function matchesWhere(row: FakeRow, where: FakeValue): boolean {
@@ -480,7 +569,8 @@ export function matchesWhere(row: FakeRow, where: FakeValue): boolean {
       continue;
     }
     if (isObject(cond) && !isFilter(cond)) {
-      throw new Error(`fake-db: unsupported nested filter on "${key}"`);
+      if (!matchesRelation(row, key, cond)) return false;
+      continue;
     }
     if (!matchValue(row[key], cond)) return false;
   }
@@ -565,6 +655,7 @@ export function createFakeDb() {
   const tables = Object.fromEntries(
     FAKE_MODELS.map((m) => [m, [] as FakeRow[]]),
   ) as Record<FakeModel, FakeRow[]>;
+  relationTables = tables;
 
   const conflicts = (
     model: FakeModel,
@@ -809,6 +900,9 @@ export function createFakeDb() {
     radarCeoLead: delegate("radarCeoLead"),
     radarPostVerdict: delegate("radarPostVerdict"),
     radarJudgeCall: delegate("radarJudgeCall"),
+    radarAction: delegate("radarAction"),
+    radarCategory: delegate("radarCategory"),
+    radarCompetitorCategory: delegate("radarCompetitorCategory"),
   };
 
   const client = {

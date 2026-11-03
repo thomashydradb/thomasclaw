@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { env } from "~/env";
 import { db } from "~/server/clients/db";
+import { selfUrl } from "~/server/clients/self-url";
 
 // QStash as a precise, durable one-shot timer for cron jobs.
 //
@@ -16,7 +17,15 @@ import { db } from "~/server/clients/db";
 // Everything here is env-gated: without QSTASH_TOKEN the functions no-op and
 // the sweeper remains the only scheduler (today's behavior).
 
-const QSTASH_BASE = "https://qstash.upstash.io/v2";
+// QStash takes a URL destination raw in the path (its docs: /v2/publish/https://example.com);
+// percent-encoding it makes the regional endpoints answer 400 "invalid scheme".
+const QSTASH_BASE = `${(env.QSTASH_URL ?? "https://qstash.upstash.io").replace(/\/+$/, "")}/v2`;
+
+// QStash rejects a deduplication id with ':' in it ("DeduplicationId cannot
+// contain ':'"), so ids are reduced to letters, digits, '-' and '_'.
+function dedupId(raw: string): string {
+  return raw.replace(/[^A-Za-z0-9_-]/g, "-");
+}
 
 export function isQstashEnabled(): boolean {
   return !!env.QSTASH_TOKEN && !!env.NEXT_PUBLIC_APP_URL;
@@ -49,26 +58,23 @@ export async function scheduleNextFire(
     });
     if (!job?.enabled) return;
 
-    const res = await fetch(
-      `${QSTASH_BASE}/publish/${encodeURIComponent(deliveryUrl())}`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${env.QSTASH_TOKEN}`,
-          "Content-Type": "application/json",
-          // Absolute delivery time (unix seconds). QStash fires at this
-          // moment; retries with backoff on non-2xx.
-          "Upstash-Not-Before": String(
-            Math.floor(nextRunAt.getTime() / 1000),
-          ),
-          "Upstash-Retries": "3",
-          // Dedupe: one outstanding fire per job per scheduled minute.
-          "Upstash-Deduplication-Id": `${jobId}:${nextRunAt.getTime()}`,
-        },
-        body: JSON.stringify({ jobId }),
-        signal: AbortSignal.timeout(10_000),
+    const res = await fetch(`${QSTASH_BASE}/publish/${deliveryUrl()}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.QSTASH_TOKEN}`,
+        "Content-Type": "application/json",
+        // Absolute delivery time (unix seconds). QStash fires at this
+        // moment; retries with backoff on non-2xx.
+        "Upstash-Not-Before": String(Math.floor(nextRunAt.getTime() / 1000)),
+        "Upstash-Retries": "3",
+        // No deduplication id: the previous fire was just cancelled, and
+        // QStash drops a publish whose id matches that cancelled message, so
+        // a per-minute id lost the next fire after every manual run. A
+        // duplicate delivery is harmless: the qstash route's claim is atomic.
       },
-    );
+      body: JSON.stringify({ jobId }),
+      signal: AbortSignal.timeout(10_000),
+    });
     if (!res.ok) {
       console.error(
         `[qstash] schedule failed for job ${jobId}: ${res.status} ${await res
@@ -154,6 +160,31 @@ export async function verifyQstashSignature(
   return false;
 }
 
+/**
+ * Queue a CRON_SECRET-authenticated POST back into this app through QStash.
+ * Segment handoffs used to fetch the deployment directly, so a long run was
+ * one chain of self-invocations and Vercel cut it off with 508
+ * INFINITE_LOOP_DETECTED after a few segments. A QStash delivery reaches the
+ * route as a fresh external request, so the chain restarts every segment.
+ * Returns true once QStash accepted the message; false (QStash off, or the
+ * publish failed) tells the caller to fall back to the direct call.
+ */
+export async function publishSelfPost(a: {
+  path: string;
+  body: unknown;
+  deduplicationId: string;
+}): Promise<boolean> {
+  if (!isQstashEnabled() || !env.CRON_SECRET) return false;
+  const published = await publishQstashMessage({
+    destination: selfUrl(a.path),
+    body: JSON.stringify(a.body),
+    deduplicationId: a.deduplicationId,
+    retries: 2,
+    forwardHeaders: { Authorization: `Bearer ${env.CRON_SECRET}` },
+  });
+  return published !== null;
+}
+
 // ---- Competitor Radar additions (docs/competitor-radar.md) ----------------
 // Used only when QStash is configured; Radar works fully without them.
 
@@ -180,21 +211,18 @@ export async function upsertQstashSchedule(a: {
   retries?: number;
 }): Promise<{ scheduleId: string }> {
   if (!env.QSTASH_TOKEN) throw new Error("[qstash] QSTASH_TOKEN is not set");
-  const res = await fetch(
-    `${QSTASH_BASE}/schedules/${encodeURIComponent(a.destination)}`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${env.QSTASH_TOKEN}`,
-        "Content-Type": "application/json",
-        "Upstash-Cron": a.cron,
-        "Upstash-Schedule-Id": a.scheduleId,
-        "Upstash-Retries": String(a.retries ?? 3),
-      },
-      body: a.body ?? "{}",
-      signal: AbortSignal.timeout(10_000),
+  const res = await fetch(`${QSTASH_BASE}/schedules/${a.destination}`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${env.QSTASH_TOKEN}`,
+      "Content-Type": "application/json",
+      "Upstash-Cron": a.cron,
+      "Upstash-Schedule-Id": a.scheduleId,
+      "Upstash-Retries": String(a.retries ?? 3),
     },
-  );
+    body: a.body ?? "{}",
+    signal: AbortSignal.timeout(10_000),
+  });
   if (!res.ok) {
     throw new Error(
       `[qstash] schedule upsert failed for ${a.scheduleId}: ${res.status}`,
@@ -247,6 +275,8 @@ export async function publishQstashMessage(a: {
   notBefore?: Date;
   deduplicationId?: string;
   retries?: number;
+  // Headers QStash sets on the delivery itself (sent as Upstash-Forward-*).
+  forwardHeaders?: Record<string, string>;
 }): Promise<{ messageId: string } | null> {
   if (!isQstashEnabled()) return null;
   const headers: Record<string, string> = {
@@ -254,24 +284,24 @@ export async function publishQstashMessage(a: {
     "Content-Type": "application/json",
     "Upstash-Retries": String(a.retries ?? 3),
   };
+  for (const [name, value] of Object.entries(a.forwardHeaders ?? {})) {
+    headers[`Upstash-Forward-${name}`] = value;
+  }
   if (a.notBefore) {
     headers["Upstash-Not-Before"] = String(
       Math.floor(a.notBefore.getTime() / 1000),
     );
   }
   if (a.deduplicationId) {
-    headers["Upstash-Deduplication-Id"] = a.deduplicationId;
+    headers["Upstash-Deduplication-Id"] = dedupId(a.deduplicationId);
   }
   try {
-    const res = await fetch(
-      `${QSTASH_BASE}/publish/${encodeURIComponent(a.destination)}`,
-      {
-        method: "POST",
-        headers,
-        body: a.body,
-        signal: AbortSignal.timeout(10_000),
-      },
-    );
+    const res = await fetch(`${QSTASH_BASE}/publish/${a.destination}`, {
+      method: "POST",
+      headers,
+      body: a.body,
+      signal: AbortSignal.timeout(10_000),
+    });
     if (!res.ok) {
       console.error(`[qstash] publish failed: ${res.status}`);
       return null;

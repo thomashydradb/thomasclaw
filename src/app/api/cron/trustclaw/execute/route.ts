@@ -17,7 +17,8 @@ function safeEqual(a: string, b: string): boolean {
   return timingSafeEqual(ab, bb);
 }
 
-// Pro + Fluid Compute ceiling - the runner's 720s wall clock needs headroom.
+// The Vercel Hobby ceiling. The runner ends each segment of a run well inside
+// it and continues longer runs in /api/cron/trustclaw/continue.
 export const maxDuration = 300;
 
 export async function POST(request: Request) {
@@ -50,7 +51,8 @@ export async function POST(request: Request) {
     );
   }
 
-  const { jobId, invocationId, trigger, nowOverride } = parsed.data;
+  const { jobId, invocationId, trigger, nowOverride, scheduledFor, queue } =
+    parsed.data;
 
   // Validate the fencing token before accepting - a stale dispatch whose lock
   // was reclaimed by a newer invocation must not run.
@@ -77,6 +79,8 @@ export async function POST(request: Request) {
       invocationId,
       trigger,
       ...(nowOverride ? { nowOverride } : {}),
+      ...(scheduledFor ? { scheduledFor } : {}),
+      queue,
     });
   } else {
     after(
@@ -85,6 +89,8 @@ export async function POST(request: Request) {
         invocationId,
         trigger,
         nowOverride,
+        scheduledFor,
+        queue,
       }),
     );
   }

@@ -2,7 +2,8 @@ import "server-only";
 
 import { abortActorRun } from "~/server/clients/apify";
 import { db } from "~/server/clients/db";
-import { RADAR_COMPETITORS, RADAR_TIMING, SCAN_DAY_LABELS } from "./config";
+import { RADAR_TIMING, SCAN_DAY_LABELS } from "./config";
+import { seedCompetitors } from "./competitors";
 import {
   finalizeActivityScan,
   finalizeRosterScan,
@@ -12,6 +13,7 @@ import {
   effectiveMonitorState,
   planActivityRuns,
   planRosterRuns,
+  rosterPlanCostUsd,
   type PlannableRep,
   type PlannedRun,
 } from "./plan";
@@ -94,33 +96,6 @@ function skipped(
     message: extra?.message ?? SKIP_MESSAGES[reason],
     ...(extra?.scanId ? { scanId: extra.scanId } : {}),
   };
-}
-
-export async function syncCompetitors(): Promise<void> {
-  for (const c of RADAR_COMPETITORS) {
-    await db.radarCompetitor.upsert({
-      where: { slug: c.slug },
-      create: {
-        slug: c.slug,
-        name: c.name,
-        linkedinUrl: c.linkedinUrl,
-        linkedinUniversalName: c.universalName,
-        aliases: [...c.aliases],
-        active: true,
-      },
-      update: {
-        name: c.name,
-        linkedinUrl: c.linkedinUrl,
-        linkedinUniversalName: c.universalName,
-        aliases: [...c.aliases],
-        active: true,
-      },
-    });
-  }
-  await db.radarCompetitor.updateMany({
-    where: { slug: { notIn: RADAR_COMPETITORS.map((c) => c.slug) } },
-    data: { active: false },
-  });
 }
 
 // Two-stage reaper: after scanMaxAgeHours abort the live Apify runs (rows
@@ -218,13 +193,18 @@ function slotKeyFor(kind: ScanKind, trigger: ScanTrigger, now: Date): string {
 // Pre-insert checks shared by both kinds (steps 1-4).
 async function preflight(
   kind: ScanKind,
-  o: { trigger: ScanTrigger; now: Date },
+  o: { trigger: ScanTrigger; now: Date; ignoreTooSoon?: boolean },
 ): Promise<StartScanResult | null> {
   if (!isRadarConfigured()) return skipped("not_configured");
   await reapStaleScans(o.now);
 
+  // A roster scan scoped to a few competitors (one just added, or "Refresh
+  // roster" on a row) never makes the weekly full roster skip.
   const latest = await db.radarScan.findFirst({
-    where: { kind },
+    where: {
+      kind,
+      ...(kind === "roster" ? { competitorIds: { isEmpty: true } } : {}),
+    },
     orderBy: { startedAt: "desc" },
     select: { id: true, startedAt: true },
   });
@@ -239,6 +219,7 @@ async function preflight(
       return skipped("recently_scanned", { scanId: latest?.id });
     }
   } else if (
+    !o.ignoreTooSoon &&
     sinceLatestMs !== null &&
     sinceLatestMs < RADAR_TIMING.manualMinIntervalMin * MINUTE_MS
   ) {
@@ -259,6 +240,7 @@ async function insertScan(a: {
   failedWith?: string;
   repsPlanned?: number;
   repsSkipped?: number;
+  competitorIds?: readonly string[];
 }): Promise<
   { ok: true; scanId: string } | { ok: false; result: StartScanResult }
 > {
@@ -274,6 +256,7 @@ async function insertScan(a: {
           statusChangedAt: a.now,
           repsPlanned: a.repsPlanned ?? 0,
           repsSkipped: a.repsSkipped ?? 0,
+          competitorIds: [...(a.competitorIds ?? [])],
           ...(a.failedWith
             ? { status: "failed", error: a.failedWith, completedAt: a.now }
             : { status: "starting" }),
@@ -363,7 +346,7 @@ export async function startActivityScan(o: {
     });
   }
 
-  await syncCompetitors();
+  await seedCompetitors();
   const roles = monitoredRolesOf(settings);
   const activeCompetitors = await db.radarCompetitor.findMany({
     where: { active: true },
@@ -472,13 +455,24 @@ export async function startActivityScan(o: {
   };
 }
 
+// competitorIds scopes the scan to those competitors (a competitor that was
+// just added, or "Refresh roster" on one row): only their reps can be
+// re-checked as missing (selectRecheckCandidates), and the 30-minute manual
+// spacing is waived because the scan is small. The one-active-per-kind index
+// still refuses it while another roster scan runs (scan_active).
 export async function startRosterScan(o: {
   trigger: ScanTrigger;
   requestedBy?: string;
   now?: Date;
+  competitorIds?: readonly string[];
 }): Promise<StartScanResult> {
   const now = o.now ?? new Date();
-  const pre = await preflight("roster", { trigger: o.trigger, now });
+  const scoped = o.competitorIds !== undefined;
+  const pre = await preflight("roster", {
+    trigger: o.trigger,
+    now,
+    ignoreTooSoon: scoped,
+  });
   if (pre) return pre;
 
   const slotKey = slotKeyFor("roster", o.trigger, now);
@@ -495,6 +489,7 @@ export async function startRosterScan(o: {
       now,
       runs: [],
       failedWith: `budget_exceeded: ${detail}`,
+      competitorIds: o.competitorIds,
     });
     if (!inserted.ok) return inserted.result;
     return skipped("budget_exceeded", {
@@ -503,13 +498,42 @@ export async function startRosterScan(o: {
     });
   }
 
-  await syncCompetitors();
+  await seedCompetitors();
   const competitors = await db.radarCompetitor.findMany({
-    where: { active: true },
+    where: {
+      active: true,
+      ...(o.competitorIds ? { id: { in: [...o.competitorIds] } } : {}),
+    },
     orderBy: { slug: "asc" },
-    select: { linkedinUrl: true },
+    select: { id: true, linkedinUrl: true },
   });
-  const runs = planRosterRuns(competitors.map((c) => c.linkedinUrl));
+  if (competitors.length === 0) {
+    return skipped("no_reps", {
+      message: scoped
+        ? "No active competitor to refresh."
+        : "No active competitors to refresh.",
+    });
+  }
+  const runs = planRosterRuns(competitors);
+  const planned = rosterPlanCostUsd(runs);
+  if (planned > settings.rosterBudgetUsd) {
+    const detail = `${competitors.length} competitors need up to $${planned.toFixed(2)}, over the roster budget $${settings.rosterBudgetUsd.toFixed(2)} (Radar Settings)`;
+    const inserted = await insertScan({
+      kind: "roster",
+      trigger: o.trigger,
+      slotKey,
+      requestedBy,
+      now,
+      runs: [],
+      failedWith: `roster_budget: ${detail}`,
+      competitorIds: scoped ? competitors.map((c) => c.id) : [],
+    });
+    if (!inserted.ok) return inserted.result;
+    return skipped("budget_exceeded", {
+      message: `Roster refresh skipped: ${detail}.`,
+      scanId: inserted.scanId,
+    });
+  }
   const inserted = await insertScan({
     kind: "roster",
     trigger: o.trigger,
@@ -517,6 +541,7 @@ export async function startRosterScan(o: {
     requestedBy,
     now,
     runs,
+    competitorIds: scoped ? competitors.map((c) => c.id) : [],
   });
   if (!inserted.ok) return inserted.result;
   console.warn(`[radar] roster scan ${inserted.scanId} started (${o.trigger})`);

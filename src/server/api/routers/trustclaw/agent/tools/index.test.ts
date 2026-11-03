@@ -10,7 +10,12 @@ import { createCustomTools } from "./index";
 describe("createCustomTools", () => {
   it("offers no memory tools without HydraDB, the only memory store", () => {
     const tools = createCustomTools("instance-1", "UTC", { hydra: false });
-    expect(Object.keys(tools).sort()).toEqual(["generate_image", "schedule"]);
+    expect(Object.keys(tools).sort()).toEqual([
+      "generate_image",
+      "office_status",
+      "schedule",
+      "smoke_break_ideas",
+    ]);
   });
 
   it("drops BOTH memory tools in incognito mode", () => {
@@ -32,6 +37,17 @@ describe("createCustomTools", () => {
     });
     expect(tools).toHaveProperty("memory_save");
     expect(tools).toHaveProperty("memory_search");
+  });
+
+  it("drops only the memory tools when the request opted out of memory", () => {
+    const tools = createCustomTools("instance-1", "UTC", {
+      memory: false,
+      hydra: true,
+    });
+    expect(tools).not.toHaveProperty("memory_save");
+    expect(tools).not.toHaveProperty("memory_search");
+    expect(tools).toHaveProperty("hydra_search");
+    expect(tools).toHaveProperty("knowledge_ingest");
   });
 
   it("always exposes the schedule tool", () => {
@@ -60,7 +76,9 @@ describe("createCustomTools", () => {
         "knowledge_ingest",
         "memory_save",
         "memory_search",
+        "office_status",
         "schedule",
+        "smoke_break_ideas",
       ]);
     });
 
